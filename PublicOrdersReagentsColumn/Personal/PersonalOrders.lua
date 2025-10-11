@@ -6,6 +6,52 @@
 local addonName, addon = ...
 addon.personal = addon.personal or {}
 
+local function SafeCall(func, ...)
+  if type(func) ~= "function" then return nil end
+  local ok, result = pcall(func, ...)
+  if ok then return result end
+  return nil
+end
+
+local function ExtractMaxNumber(value)
+  if type(value) == "number" then
+    return value
+  elseif type(value) == "table" then
+    local best
+    for _, v in pairs(value) do
+      local n = ExtractMaxNumber(v)
+      if n then best = best and math.max(best, n) or n end
+    end
+    return best
+  end
+  return nil
+end
+
+local function GetFirstNumberFromKeys(obj, keys)
+  if type(obj) ~= "table" then return nil end
+  for _, key in ipairs(keys) do
+    local v = obj[key]
+    if type(v) == "number" then
+      return v
+    elseif type(v) == "table" then
+      local n = ExtractMaxNumber(v)
+      if n then return n end
+    end
+  end
+  return nil
+end
+
+local function GetMaxNumberFromKeys(obj, keys)
+  if type(obj) ~= "table" then return nil end
+  local best
+  for _, key in ipairs(keys) do
+    local v = obj[key]
+    local n = ExtractMaxNumber(v)
+    if n then best = best and math.max(best, n) or n end
+  end
+  return best
+end
+
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
   -- Alliance
@@ -106,7 +152,8 @@ function addon.personal.RefreshVisibleSenderLabels()
         local cached = guid and addon._porcFactionByGUID[guid]
         if cached then
           local nameTxt = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
-          commCell._porcSenderFS:SetText(string.format("From: %s (%s)", nameTxt, cached))
+          local quality = addon.personal.GetSenderQualityPrefix(order) or "Nodata"
+          commCell._porcSenderFS:SetText(string.format("%s - %s (%s)", quality, nameTxt, cached))
         end
       end
     end
@@ -147,6 +194,59 @@ function addon.personal.RecordOrderMeta(order)
     isRecraft = order.isRecraft,
     provided  = addon.personal.CopyProvidedReagents(order.reagents),
   }
+end
+
+local OPERATION_MAX_QUALITY_KEYS = {"maxQuality", "highestQuality", "qualityLevel", "numQualityTiers"}
+local OPERATION_PREDICTED_QUALITY_KEYS = {"craftingQuality", "expectedQuality", "quality", "currentQuality"}
+local OPERATION_MAX_DIFFICULTY_KEYS = {"maxDifficulty", "recipeDifficulty", "difficulty", "baseDifficulty", "requiredSkillRank"}
+local OPERATION_SKILL_KEYS = {"skill", "modifiedSkill", "currentSkill", "displayedSkill"}
+local OPERATION_BONUS_SKILL_KEYS = {"bonusSkill", "bonusSkillPoints", "bonusProfessionSkill", "finishingBonusSkill"}
+
+function addon.personal.GetCraftingOperationInfo(order)
+  if not order or not order.orderID then return nil end
+  if not C_TradeSkillUI then return nil end
+  local info = SafeCall(C_TradeSkillUI.GetCraftingOperationInfoForOrder, order.orderID)
+  if type(info) == "table" then return info end
+  return nil
+end
+
+local function BuildSkillFromOperationInfo(info)
+  local skill = GetMaxNumberFromKeys(info, OPERATION_SKILL_KEYS)
+  if skill then return skill end
+  local base = GetMaxNumberFromKeys(info, {"professionSkillLevel", "baseSkill", "skillLevel"})
+  local bonus = GetMaxNumberFromKeys(info, OPERATION_BONUS_SKILL_KEYS)
+  if base and bonus then
+    return base + bonus
+  end
+  return base or nil
+end
+
+function addon.personal.GetSenderQualityPrefix(order)
+  if not order then return nil end
+  local info = addon.personal.GetCraftingOperationInfo(order)
+  if not info then return nil end
+
+  local maxQuality = GetMaxNumberFromKeys(info, OPERATION_MAX_QUALITY_KEYS)
+  local predictedQuality = GetFirstNumberFromKeys(info, OPERATION_PREDICTED_QUALITY_KEYS)
+  if maxQuality and predictedQuality then
+    if predictedQuality >= maxQuality then
+      return "Max"
+    else
+      return "Low"
+    end
+  end
+
+  local maxDifficulty = GetMaxNumberFromKeys(info, OPERATION_MAX_DIFFICULTY_KEYS)
+  local skill = BuildSkillFromOperationInfo(info)
+  if maxDifficulty and skill then
+    if skill >= maxDifficulty then
+      return "Max"
+    else
+      return "Low"
+    end
+  end
+
+  return nil
 end
 
 function addon.personal.GetItemNameSafe(itemID)
