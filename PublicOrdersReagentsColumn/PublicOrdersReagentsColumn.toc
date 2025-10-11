@@ -1,0 +1,69 @@
+## Interface: 110200
+## Title: No Mats; No Make
+## Version: 11.2-001
+## Notes: NPC Orders - shows the reward icons without needing to mouse over
+## Author: Teelo
+## X-Curse-Project-ID: 841061
+## IconTexture: Interface\Icons\INV_Alchemy_90_Reagent_Blue
+## LoadOnDemand: 1
+## LoadWith: Blizzard_Professions
+## OptionalDeps: Auctionator
+## SavedVariablesPerCharacter: PublicOrdersReagentsColumnToolSelectionDB
+## SavedVariables: PublicOrdersReagentsColumnADB
+
+## Category-enUS: Professions
+## Category-deDE: Berufe
+## Category-esES: Profesiones
+## Category-esMX: Profesiones
+## Category-frFR: Métiers
+## Category-itIT: Professioni
+## Category-koKR: 전문 기술
+## Category-ptBR: Profissões
+## Category-ruRU: Профессии
+## Category-zhCN: 专业
+## Category-zhTW: 專業技能
+
+libs\LibStub\LibStub.lua
+libs\CallbackHandler-1.0\CallbackHandler-1.0.xml
+libs\AceAddon-3.0\AceAddon-3.0.xml
+libs\AceEvent-3.0\AceEvent-3.0.xml
+libs\AceTimer-3.0\AceTimer-3.0.xml
+libs\AceBucket-3.0\AceBucket-3.0.xml
+libs\AceHook-3.0\AceHook-3.0.xml
+libs\AceDB-3.0\AceDB-3.0.xml
+libs\AceDBOptions-3.0\AceDBOptions-3.0.xml
+libs\AceLocale-3.0\AceLocale-3.0.xml
+libs\AceConsole-3.0\AceConsole-3.0.xml
+libs\AceGUI-3.0\AceGUI-3.0.xml
+libs\AceConfig-3.0\AceConfig-3.0.xml
+
+Locales\enus.lua
+Locales\zhCN.lua
+
+## Personal orders module (new)
+Personal\PersonalOrders.lua
+
+## Icons on crafting orders module
+PublicOrdersReagentsColumn.lua
+
+## 'Offline' crafting orders module
+TabHandler.lua
+DuplicateOrdersPage.lua
+DuplicateOrdersPage.xml
+
+## No weekly quest warning module
+NoWeeklyQuestWarning.xml
+NoWeeklyQuestWarning.lua
+
+## Tool flyout automation module
+ToolFlyoutButton.xml
+ToolFlyoutButton.lua
+ToolSelectionFrame.xml
+ToolSelectionFrame.lua
+
+MoveCreateButton.lua
+SkillUpIcon.lua
+FirstCraftIcon.lua
+MissingMatCost.lua
+options.lua
+init.lua
