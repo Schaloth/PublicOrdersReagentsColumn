@@ -137,6 +137,7 @@ local PORC_GetCommissionCopper            = addon.personal.GetCommissionCopper
 local PORC_AllRequiredPresent_HQ          = addon.personal.AllRequiredPresent_HQ
 local PORC_IsOnlyAcuityMissing_HQ         = addon.personal.IsOnlyAcuityMissing_HQ
 local PORC_ShouldGreenHighlight           = addon.personal.ShouldGreenHighlight
+local PORC_GetPersonalOrderQualityPrefix  = addon.personal.GetPersonalOrderQualityPrefix
 
 -- === Render ===
 local function showGeneric(self, orders, browseType, offset, isSorted)
@@ -282,7 +283,14 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
           fs:SetFont(fnt, math.floor((fsize or 14) * 1.5 + 0.5), fflags)
           local facTxt  = faction or "?"
           local nameTxt = senderName or "Unknown"
-          fs:SetText(string.format("From: %s (%s)", nameTxt, facTxt))
+          local qualityPrefix = "Nodata"
+          if order.orderType == Enum.CraftingOrderType.Personal then
+            local prefix = PORC_GetPersonalOrderQualityPrefix(order)
+            if type(prefix) == "string" and prefix ~= "" then
+              qualityPrefix = prefix
+            end
+          end
+          fs:SetText(string.format("%s - %s (%s)", qualityPrefix, nameTxt, facTxt))
           fs:Show()
           if not faction then
             local guid = PORC_GetOrderCustomerGUID(order)
@@ -542,7 +550,14 @@ EventUtil.ContinueOnAddOnLoaded("Blizzard_Professions", function()
         fs:SetFont(fnt, math.floor((fsize or 14) * 1.5 + 0.5), fflags)
         local facTxt  = faction or "?"
         local nameTxt = senderName or "Unknown"
-        fs:SetText(string.format("From: %s (%s)", nameTxt, facTxt))
+        local qualityPrefix = "Nodata"
+        if order.orderType == Enum.CraftingOrderType.Personal then
+          local prefix = PORC_GetPersonalOrderQualityPrefix(order)
+          if type(prefix) == "string" and prefix ~= "" then
+            qualityPrefix = prefix
+          end
+        end
+        fs:SetText(string.format("%s - %s (%s)", qualityPrefix, nameTxt, facTxt))
         fs:Show()
         if not faction then
           local guid = PORC_GetOrderCustomerGUID(order)

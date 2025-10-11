@@ -6,6 +6,23 @@
 local addonName, addon = ...
 addon.personal = addon.personal or {}
 
+local unpack = table.unpack or _G.unpack
+
+local function PORC_ToNumber(value)
+  if type(value) == "number" then return value end
+  if type(value) == "string" then
+    local n = tonumber(value)
+    if n then return n end
+  end
+  return nil
+end
+
+local function PORC_ToNumberOrZero(value)
+  local n = PORC_ToNumber(value)
+  if n then return n end
+  return 0
+end
+
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
   -- Alliance
@@ -104,10 +121,14 @@ function addon.personal.RefreshVisibleSenderLabels()
       if order and commCell and commCell._porcSenderFS then
         local guid = addon.personal.GetOrderCustomerGUID(order)
         local cached = guid and addon._porcFactionByGUID[guid]
-        if cached then
-          local nameTxt = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
-          commCell._porcSenderFS:SetText(string.format("From: %s (%s)", nameTxt, cached))
+      if cached then
+        local nameTxt = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+        local qualityPrefix = "Nodata"
+        if order.orderType == Enum.CraftingOrderType.Personal then
+          qualityPrefix = addon.personal.GetPersonalOrderQualityPrefix(order) or "Nodata"
         end
+        commCell._porcSenderFS:SetText(string.format("%s - %s (%s)", qualityPrefix, nameTxt, cached))
+      end
       end
     end
   end
@@ -138,15 +159,386 @@ end
 
 function addon.personal.RecordOrderMeta(order)
   if not order or not order.orderID then return end
-  addon._porcOrderMetaByID[order.orderID] = {
-    sender    = addon.personal.GetSenderNameFromOrder(order),
-    faction   = addon.personal.GetFactionSmart(order),
-    guid      = addon.personal.GetOrderCustomerGUID(order),
-    orderType = order.orderType,
-    spellID   = order.spellID,
-    isRecraft = order.isRecraft,
-    provided  = addon.personal.CopyProvidedReagents(order.reagents),
+
+  local previous = addon._porcOrderMetaByID[order.orderID]
+  local version = (previous and previous._porcVersion or 0) + 1
+
+  local meta = {
+    sender      = addon.personal.GetSenderNameFromOrder(order),
+    faction     = addon.personal.GetFactionSmart(order),
+    guid        = addon.personal.GetOrderCustomerGUID(order),
+    orderType   = order.orderType,
+    spellID     = order.spellID,
+    isRecraft   = order.isRecraft,
+    orderID     = order.orderID,
+    provided    = addon.personal.CopyProvidedReagents(order.reagents),
+    required    = addon.personal.CopyProvidedReagents(order.requiredReagents),
+    optional    = addon.personal.CopyProvidedReagents(order.optionalReagents),
+    finishing   = addon.personal.CopyProvidedReagents(order.finishingReagents),
+    modifiers   = addon.personal.CopyProvidedReagents(order.modifiers),
+    salvaged    = addon.personal.CopyProvidedReagents(order.salvagedReagents),
+    _porcVersion = version,
   }
+
+  meta.hasAllRequiredAnyQuality = addon.personal.AllReagentsPresent_AnyQuality(meta)
+  meta._porcQualityCache = nil
+
+  addon._porcOrderMetaByID[order.orderID] = meta
+end
+
+local function PORC_ExtractEntryDetails(entry)
+  if type(entry) ~= "table" then return nil end
+
+  local itemID = entry.itemID
+                 or (entry.item and entry.item.itemID)
+                 or (entry.reagent and entry.reagent.itemID)
+                 or entry.reagentID
+  if not itemID then return nil end
+
+  local qty = entry.quantity
+              or (entry.item and entry.item.quantity)
+              or (entry.reagent and entry.reagent.quantity)
+              or entry.amount
+              or entry.quantityRequired
+              or 0
+  qty = PORC_ToNumberOrZero(qty)
+  if qty <= 0 then return nil end
+
+  local slotIndex = entry.reagentSlot
+                    or entry.reagentSlotIndex
+                    or entry.slotIndex
+                    or entry.slot
+                    or entry.craftingReagentSlot
+                    or entry.reagentSlotSchematicIndex
+  if not slotIndex and entry.reagent then
+    slotIndex = entry.reagent.reagentSlot
+                or entry.reagent.reagentSlotIndex
+                or entry.reagent.slotIndex
+                or entry.reagent.slot
+  end
+  local slotNumber = PORC_ToNumber(slotIndex)
+
+  local dataSlotIndex = entry.dataSlotIndex
+                        or entry.dataSlot
+                        or entry.dataSlotID
+  if not dataSlotIndex and entry.reagent then
+    dataSlotIndex = entry.reagent.dataSlotIndex
+                    or entry.reagent.dataSlot
+                    or entry.reagent.dataSlotID
+  end
+  local dataSlotNumber = PORC_ToNumber(dataSlotIndex)
+
+  return slotNumber, itemID, qty, dataSlotNumber
+end
+
+local function PORC_AddAllocation(allocations, slotIndex, itemID, quantity, dataSlotIndex)
+  if not slotIndex or not itemID then return end
+  quantity = PORC_ToNumberOrZero(quantity)
+  if quantity <= 0 then return end
+
+  allocations[slotIndex] = allocations[slotIndex] or {}
+  local entry = { itemID = itemID, quantity = quantity }
+  if dataSlotIndex then entry.dataSlotIndex = dataSlotIndex end
+  table.insert(allocations[slotIndex], entry)
+end
+
+local function PORC_BuildAllocations(meta, schematic)
+  if not meta then return nil end
+
+  local allocations = {}
+  local leftovers = {}
+
+  local function rememberLeftover(itemID, quantity)
+    if not itemID then return end
+    quantity = PORC_ToNumberOrZero(quantity)
+    if quantity <= 0 then return end
+    leftovers[itemID] = (leftovers[itemID] or 0) + quantity
+  end
+
+  if type(meta.provided) == "table" then
+    for _, entry in ipairs(meta.provided) do
+      local slotIndex, itemID, quantity, dataSlotIndex = PORC_ExtractEntryDetails(entry)
+      if itemID and quantity and quantity > 0 then
+        if slotIndex then
+          PORC_AddAllocation(allocations, slotIndex, itemID, quantity, dataSlotIndex)
+        else
+          rememberLeftover(itemID, quantity)
+        end
+      end
+    end
+  end
+
+  local function useHints(list)
+    if type(list) ~= "table" then return end
+    for _, entry in ipairs(list) do
+      local slotIndex, itemID, quantity, dataSlotIndex = PORC_ExtractEntryDetails(entry)
+      local available = itemID and leftovers[itemID]
+      if available and available > 0 and slotIndex then
+        local allocateQty = math.min(available, quantity or available)
+        PORC_AddAllocation(allocations, slotIndex, itemID, allocateQty, dataSlotIndex)
+        leftovers[itemID] = math.max(0, available - allocateQty)
+      end
+    end
+  end
+
+  useHints(meta.required)
+  useHints(meta.optional)
+  useHints(meta.finishing)
+  useHints(meta.modifiers)
+  useHints(meta.salvaged)
+
+  if schematic and next(leftovers) then
+    local slots = schematic.reagentSlotSchematics or {}
+    for _, slotInfo in ipairs(slots) do
+      local slotIndex = slotInfo and (slotInfo.reagentSlotSchematicIndex
+                      or slotInfo.slotIndex
+                      or slotInfo.reagentSlot
+                      or slotInfo.slot
+                      or slotInfo.dataSlotIndex
+                      or slotInfo.dataSlotID)
+      slotIndex = PORC_ToNumber(slotIndex)
+      if slotIndex then
+        for _, reagentInfo in ipairs(slotInfo.reagents or {}) do
+          local itemID = reagentInfo.itemID or reagentInfo.reagentID
+          local available = itemID and leftovers[itemID]
+          if available and available > 0 then
+            local dataSlotIndex = reagentInfo.dataSlotIndex or reagentInfo.dataSlotID or reagentInfo.slotIndex
+            dataSlotIndex = PORC_ToNumber(dataSlotIndex)
+            PORC_AddAllocation(allocations, slotIndex, itemID, available, dataSlotIndex)
+            leftovers[itemID] = 0
+            break
+          end
+        end
+      end
+    end
+  end
+
+  local hasAny = false
+  for _, list in pairs(allocations) do
+    if type(list) == "table" and #list > 0 then
+      hasAny = true
+      break
+    end
+  end
+
+  if not hasAny then return nil end
+  return allocations
+end
+
+local function PORC_FlattenAllocations(allocations)
+  if type(allocations) ~= "table" then return nil end
+  local flat = {}
+  for slotIndex, list in pairs(allocations) do
+    if type(slotIndex) == "number" and type(list) == "table" then
+      for _, entry in ipairs(list) do
+        if type(entry) == "table" and entry.itemID and entry.quantity then
+          local info = {
+            itemID = entry.itemID,
+            quantity = entry.quantity,
+            slotIndex = slotIndex,
+            reagentSlotIndex = slotIndex,
+            reagentSlotSchematicIndex = slotIndex,
+          }
+          if entry.dataSlotIndex then
+            info.dataSlotIndex = entry.dataSlotIndex
+          end
+          table.insert(flat, info)
+        end
+      end
+    end
+  end
+  if #flat == 0 then return nil end
+  return flat
+end
+
+local function PORC_TryCraftingOperationInfo(meta, order, allocationsBySlot, allocationList)
+  if not meta or not meta.spellID then return nil end
+
+  local recipeID = meta.spellID
+  local isRecraft = meta.isRecraft
+  local orderID = order and order.orderID or meta.orderID
+
+  local attempts = {}
+
+  local function enqueue(func, ...)
+    if type(func) == "function" then
+      table.insert(attempts, { func, { ... } })
+    end
+  end
+
+  if C_TradeSkillUI and C_TradeSkillUI.GetCraftingOperationInfo then
+    if allocationsBySlot then
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, allocationsBySlot, orderID)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, isRecraft, allocationsBySlot, orderID)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, allocationsBySlot)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, isRecraft, allocationsBySlot)
+    end
+    if allocationList then
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, allocationList, orderID)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, isRecraft, allocationList, orderID)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, allocationList)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, isRecraft, allocationList)
+    end
+    if allocationsBySlot and allocationList then
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, allocationsBySlot, allocationList, orderID)
+      enqueue(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, isRecraft, allocationsBySlot, allocationList, orderID)
+    end
+  end
+
+  if Professions and Professions.GetCraftingOperationInfo then
+    if allocationsBySlot then
+      enqueue(Professions.GetCraftingOperationInfo, recipeID, allocationsBySlot, isRecraft, orderID)
+    end
+    if allocationList then
+      enqueue(Professions.GetCraftingOperationInfo, recipeID, allocationList, isRecraft, orderID)
+    end
+  end
+
+  for _, attempt in ipairs(attempts) do
+    local func, params = attempt[1], attempt[2]
+    local ok, result = pcall(func, unpack(params))
+    if ok and type(result) == "table" then
+      return result
+    end
+  end
+
+  if C_TradeSkillUI and C_TradeSkillUI.GetCraftingOperationInfoForOrder and orderID then
+    local ok, result = pcall(C_TradeSkillUI.GetCraftingOperationInfoForOrder, orderID)
+    if ok and type(result) == "table" then
+      return result
+    end
+  end
+
+  return nil
+end
+
+local function PORC_ExtractSkillAndDifficulty(operationInfo)
+  if type(operationInfo) ~= "table" then return nil end
+
+  local skill
+  local difficulty
+
+  local skillKeys = {
+    "guaranteedSkill", "skill", "craftingSkill", "expectedSkill",
+    "currentSkill", "totalSkill", "displayedSkill",
+  }
+  for _, key in ipairs(skillKeys) do
+    local value = operationInfo[key]
+    local num = PORC_ToNumber(value)
+    if num then
+      skill = num
+      break
+    end
+  end
+
+  if not skill then
+    local base = PORC_ToNumber(operationInfo.baseSkill) or 0
+    local bonus = PORC_ToNumber(operationInfo.bonusSkill) or 0
+    local extra = PORC_ToNumber(operationInfo.extraSkill) or 0
+    local additive = PORC_ToNumber(operationInfo.additiveSkill) or 0
+    local total = base + bonus + extra + additive
+    if total > 0 then
+      skill = total
+    end
+  end
+
+  local function findThreshold(tbl)
+    if type(tbl) ~= "table" then return nil end
+    for i = #tbl, 1, -1 do
+      local value = tbl[i]
+      local direct = PORC_ToNumber(value)
+      if direct then
+        return direct
+      end
+      if type(value) == "table" then
+        local nested = PORC_ToNumber(value.threshold)
+                      or PORC_ToNumber(value.skill)
+                      or PORC_ToNumber(value.value)
+                      or PORC_ToNumber(value.requiredSkill)
+        if nested then
+          return nested
+        end
+      end
+    end
+    return nil
+  end
+
+  local thresholdKeys = {
+    "guaranteedSkillThresholds", "qualityThresholds", "thresholds",
+    "qualitySkillThresholds", "skillThresholds", "qualityValues",
+  }
+  for _, key in ipairs(thresholdKeys) do
+    difficulty = findThreshold(operationInfo[key])
+    if difficulty then break end
+  end
+
+  if not difficulty then
+    local directKeys = {
+      "recipeDifficulty", "difficulty", "highestQualityDifficulty",
+      "upperSkillThreshold", "upperSkillTreshold", "maxQualityRequiredSkill",
+    }
+    for _, key in ipairs(directKeys) do
+      local num = PORC_ToNumber(operationInfo[key])
+      if num then
+        difficulty = num
+        break
+      end
+    end
+  end
+
+  if not skill and not difficulty then return nil end
+  return skill, difficulty
+end
+
+function addon.personal.GetPersonalOrderQualityPrefix(order)
+  if not order or not order.orderID then return "Nodata" end
+
+  local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[order.orderID]
+  if not meta then return "Nodata" end
+  if not meta.hasAllRequiredAnyQuality then return "Nodata" end
+
+  local cache = meta._porcQualityCache
+  if cache and cache.version == meta._porcVersion and cache.prefix then
+    return cache.prefix, cache.skill, cache.difficulty
+  end
+
+  local prefix, skill, difficulty = "Nodata", nil, nil
+
+  local schematic
+  if C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic then
+    schematic = C_TradeSkillUI.GetRecipeSchematic(meta.spellID, meta.isRecraft)
+  end
+
+  local allocationsBySlot = schematic and PORC_BuildAllocations(meta, schematic) or nil
+  local allocationList = allocationsBySlot and PORC_FlattenAllocations(allocationsBySlot) or nil
+  local operationInfo = PORC_TryCraftingOperationInfo(meta, order, allocationsBySlot, allocationList)
+
+  if not operationInfo and not allocationsBySlot and C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic then
+    schematic = schematic or C_TradeSkillUI.GetRecipeSchematic(meta.spellID, meta.isRecraft)
+    allocationsBySlot = schematic and PORC_BuildAllocations(meta, schematic) or nil
+    allocationList = allocationsBySlot and PORC_FlattenAllocations(allocationsBySlot) or nil
+    operationInfo = PORC_TryCraftingOperationInfo(meta, order, allocationsBySlot, allocationList)
+  end
+
+  local computedSkill, computedDifficulty = PORC_ExtractSkillAndDifficulty(operationInfo)
+  if computedSkill and computedDifficulty then
+    skill = computedSkill
+    difficulty = computedDifficulty
+    if skill >= difficulty then
+      prefix = "Max"
+    else
+      prefix = "Low"
+    end
+  end
+
+  meta._porcQualityCache = {
+    prefix     = prefix,
+    skill      = skill,
+    difficulty = difficulty,
+    version    = meta._porcVersion,
+  }
+
+  return prefix, skill, difficulty
 end
 
 function addon.personal.GetItemNameSafe(itemID)
