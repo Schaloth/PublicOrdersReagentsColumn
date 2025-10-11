@@ -6,6 +6,8 @@
 local addonName, addon = ...
 addon.personal = addon.personal or {}
 
+local unpackSafe = (table and table.unpack) or unpack
+
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
   -- Alliance
@@ -32,6 +34,7 @@ addon._porcKnownSparkIDs = addon._porcKnownSparkIDs or {
 }
 addon._porcSparkCache = addon._porcSparkCache or {}
 addon._porcHeraldryCache = addon._porcHeraldryCache or {}
+addon._porcOrderQualityCacheByID = addon._porcOrderQualityCacheByID or {}
 
 function addon.personal.GetOrderCustomerGUID(order)
   if not order then return nil end
@@ -104,10 +107,10 @@ function addon.personal.RefreshVisibleSenderLabels()
       if order and commCell and commCell._porcSenderFS then
         local guid = addon.personal.GetOrderCustomerGUID(order)
         local cached = guid and addon._porcFactionByGUID[guid]
-        if cached then
-          local nameTxt = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
-          commCell._porcSenderFS:SetText(string.format("From: %s (%s)", nameTxt, cached))
-        end
+        local faction = cached or addon.personal.GetFactionSmart(order) or "?"
+        local nameTxt = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+        local prefix = addon.personal.GetSenderQualityPrefix(order)
+        commCell._porcSenderFS:SetText(string.format("%s - %s (%s)", prefix or "Nodata", nameTxt, faction))
       end
     end
   end
@@ -136,9 +139,40 @@ function addon.personal.CopyProvidedReagents(reagents)
   return out
 end
 
+local function buildReagentSignatureSegment(parts, list)
+  if type(list) ~= "table" then return end
+  for _, entry in ipairs(list) do
+    local itemID = (entry and entry.itemID)
+                or (entry and entry.reagent and entry.reagent.itemID)
+                or (entry and entry.reagentID)
+    local qty = (entry and entry.quantity)
+              or (entry and entry.item and entry.item.quantity)
+              or (entry and entry.reagent and entry.reagent.quantity)
+              or entry.quantityRequired
+              or entry.amount
+              or 0
+    if itemID or qty ~= 0 then
+      table.insert(parts, string.format("%s:%s", tostring(itemID or "?"), tostring(qty or "0")))
+    end
+  end
+end
+
+function addon.personal.BuildReagentSignature(order)
+  if not order then return nil end
+  local parts = {}
+  buildReagentSignatureSegment(parts, order.reagents)
+  buildReagentSignatureSegment(parts, order.optionalReagents)
+  buildReagentSignatureSegment(parts, order.finishingReagents)
+  buildReagentSignatureSegment(parts, order.modifiers)
+  buildReagentSignatureSegment(parts, order.salvagedReagents)
+  if #parts == 0 then return nil end
+  table.sort(parts)
+  return table.concat(parts, ";")
+end
+
 function addon.personal.RecordOrderMeta(order)
   if not order or not order.orderID then return end
-  addon._porcOrderMetaByID[order.orderID] = {
+  local meta = {
     sender    = addon.personal.GetSenderNameFromOrder(order),
     faction   = addon.personal.GetFactionSmart(order),
     guid      = addon.personal.GetOrderCustomerGUID(order),
@@ -146,7 +180,17 @@ function addon.personal.RecordOrderMeta(order)
     spellID   = order.spellID,
     isRecraft = order.isRecraft,
     provided  = addon.personal.CopyProvidedReagents(order.reagents),
+    optional  = addon.personal.CopyProvidedReagents(order.optionalReagents),
+    finishing = addon.personal.CopyProvidedReagents(order.finishingReagents),
+    modifiers = addon.personal.CopyProvidedReagents(order.modifiers),
+    salvaged  = addon.personal.CopyProvidedReagents(order.salvagedReagents),
+    outputItemGUID   = order.outputItemGUID,
+    recraftItemGUID  = order.recraftItemGUID or order.outputItemGUID,
   }
+  meta.reagentSignature = addon.personal.BuildReagentSignature(order)
+  meta.recordedAt = (GetTime and GetTime()) or nil
+  addon._porcOrderMetaByID[order.orderID] = meta
+  addon._porcOrderQualityCacheByID[order.orderID] = nil
 end
 
 function addon.personal.GetItemNameSafe(itemID)
@@ -202,6 +246,240 @@ function addon.personal.BuildProvidedByItem(obj)
   end
 
   return byItem
+end
+
+local function getSlotDataSlotIndex(slot)
+  if not slot then return nil end
+  return slot.dataSlotIndex
+      or (slot.slotInfo and slot.slotInfo.dataSlotIndex)
+      or slot.slotIndex
+      or slot.slot
+      or slot.orderIndex
+      or slot.reagentSlotIndex
+      or nil
+end
+
+local function getSlotReagentType(slot)
+  if not slot then return nil end
+  local rType = slot.reagentType
+             or (slot.slotInfo and slot.slotInfo.reagentType)
+             or slot.type
+             or slot.reagentTypeEnum
+             or slot.dataSlotType
+  return rType
+end
+
+function addon.personal.BuildCraftingReagentTables(meta)
+  if not meta or not meta.spellID then return nil end
+  if not C_TradeSkillUI or not C_TradeSkillUI.GetRecipeSchematic then return nil end
+
+  local schematic = C_TradeSkillUI.GetRecipeSchematic(meta.spellID, meta.isRecraft)
+  local slots = (schematic and schematic.reagentSlotSchematics) or {}
+  if #slots == 0 then return nil end
+
+  local providedByItem = addon.personal.BuildProvidedByItem(meta)
+  local craftingReagents, optionalReagents, finishingReagents = {}, {}, {}
+
+  local function push(target, itemID, dataSlotIndex, quantity)
+    if not itemID or not dataSlotIndex then return end
+    local qty = tonumber(quantity) or 0
+    if qty <= 0 then return end
+    table.insert(target, {
+      itemID = itemID,
+      dataSlotIndex = dataSlotIndex,
+      quantity = qty,
+    })
+  end
+
+  for _, slot in ipairs(slots) do
+    local dataSlotIndex = getSlotDataSlotIndex(slot)
+    if dataSlotIndex then
+      local reagentType = getSlotReagentType(slot)
+      local target = craftingReagents
+      if Enum and Enum.CraftingReagentType then
+        if reagentType == Enum.CraftingReagentType.Optional then
+          target = optionalReagents
+        elseif reagentType == Enum.CraftingReagentType.Finishing then
+          target = finishingReagents
+        end
+      else
+        if reagentType == "Optional" then target = optionalReagents end
+        if reagentType == "Finishing" then target = finishingReagents end
+      end
+
+      local requiredQty = tonumber(slot.quantityRequired) or 0
+      local remaining = requiredQty
+      local slotRequired = slot.required == true
+
+      if slot.reagents then
+        for _, choice in ipairs(slot.reagents) do
+          local itemID = choice and choice.itemID
+          local have = itemID and providedByItem[itemID] or 0
+          if have > 0 then
+            local qty = have
+            local choiceQty = tonumber(choice.quantityRequired) or tonumber(choice.quantity) or tonumber(choice.amount)
+            if choiceQty and choiceQty > 0 then
+              qty = math.min(qty, choiceQty)
+            end
+            if slotRequired and remaining > 0 then
+              qty = math.min(qty, remaining)
+            end
+            push(target, itemID, dataSlotIndex, qty)
+            providedByItem[itemID] = have - qty
+            if slotRequired then
+              remaining = remaining - qty
+              if remaining <= 0 then break end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return craftingReagents, optionalReagents, finishingReagents
+end
+
+local function applyPercentModifier(value, percent)
+  local base = tonumber(value) or 0
+  local pct = tonumber(percent) or 0
+  if pct == 0 or base == 0 then
+    return base
+  end
+  if pct > -1 and pct < 1 then
+    return base * (1 + pct)
+  end
+  return base * (1 + pct / 100)
+end
+
+local function combineWithBonus(base, bonus, percent)
+  local total = (tonumber(base) or 0) + (tonumber(bonus) or 0)
+  return applyPercentModifier(total, percent)
+end
+
+local function normalizeList(list)
+  if type(list) ~= "table" then return nil end
+  return next(list) and list or nil
+end
+
+local function tryGetOperationInfo(meta, craftingReagents, optionalReagents, finishingReagents)
+  if not meta or not meta.spellID then return nil end
+  if not C_TradeSkillUI or not C_TradeSkillUI.GetCraftingOperationInfo then return nil end
+
+  local craftList    = normalizeList(craftingReagents)
+  local optionalList = normalizeList(optionalReagents)
+  local finishList   = normalizeList(finishingReagents)
+  local recraftGUID  = meta.recraftItemGUID or meta.outputItemGUID
+
+  local attempts = {
+    { meta.spellID, craftList, optionalList, finishList, nil, recraftGUID, n = 6 },
+    { meta.spellID, craftList, optionalList, finishList, nil, n = 5 },
+    { meta.spellID, craftList, optionalList, finishList, n = 4 },
+    { meta.spellID, craftList, optionalList, n = 3 },
+  }
+
+  for _, args in ipairs(attempts) do
+    local ok, info = pcall(C_TradeSkillUI.GetCraftingOperationInfo, unpackSafe(args, 1, args.n or #args))
+    if ok and info then
+      return info
+    end
+  end
+
+  return nil
+end
+
+local function extractSkillAndDifficulty(operationInfo)
+  if not operationInfo then return nil end
+
+  local percentSkill = operationInfo.percentSkillMod or operationInfo.skillMultiplier or operationInfo.operationSkillLineSkillMod
+  local percentDifficulty = operationInfo.percentDifficultyMod or operationInfo.difficultyMultiplier or operationInfo.operationSkillLineDifficultyMod
+
+  local baseSkill = operationInfo.baseSkill
+                  or operationInfo.operationSkillLineSkillLevel
+                  or operationInfo.baseOperationSkillLineSkill
+                  or operationInfo.baseSkillLevel
+                  or 0
+  local bonusSkill = operationInfo.bonusSkill
+                   or operationInfo.operationSkillLineSkillBonus
+                   or operationInfo.bonusOperationSkillLineSkill
+                   or 0
+  local totalSkill = combineWithBonus(baseSkill, bonusSkill, percentSkill)
+  if (not totalSkill or totalSkill <= 0) and operationInfo.skill then
+    totalSkill = applyPercentModifier(operationInfo.skill, percentSkill)
+  end
+
+  local baseDifficulty = operationInfo.baseDifficulty
+                       or operationInfo.difficulty
+                       or operationInfo.baseCraftingDifficulty
+                       or operationInfo.craftingDifficulty
+                       or 0
+  local bonusDifficulty = operationInfo.bonusDifficulty
+                        or operationInfo.craftingDifficultyBonus
+                        or 0
+  local totalDifficulty = combineWithBonus(baseDifficulty, bonusDifficulty, percentDifficulty)
+  if (not totalDifficulty or totalDifficulty <= 0) then
+    local alt = operationInfo.craftingDifficulty or operationInfo.recipeDifficulty or operationInfo.operationSkillLineDifficulty
+    if alt then
+      totalDifficulty = applyPercentModifier(alt, percentDifficulty)
+    end
+  end
+
+  if totalSkill and totalSkill <= 0 then totalSkill = nil end
+  if totalDifficulty and totalDifficulty <= 0 then totalDifficulty = nil end
+
+  if not totalSkill and not totalDifficulty then return nil end
+
+  return {
+    skill = totalSkill,
+    difficulty = totalDifficulty,
+  }
+end
+
+function addon.personal.ComputeOrderSkillDifficulty(meta)
+  if not meta or not meta.spellID then return nil end
+  local craftingReagents, optionalReagents, finishingReagents = addon.personal.BuildCraftingReagentTables(meta)
+  local operationInfo = tryGetOperationInfo(meta, craftingReagents, optionalReagents, finishingReagents)
+  return extractSkillAndDifficulty(operationInfo)
+end
+
+function addon.personal.GetSenderQualityPrefix(order)
+  if not order or not order.orderID then return "Nodata" end
+  local cache = addon._porcOrderQualityCacheByID[order.orderID]
+  local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[order.orderID]
+  if cache and cache.signature == (meta and meta.reagentSignature) and cache.computed then
+    return cache.prefix or "Nodata"
+  end
+
+  local prefix = "Nodata"
+  local signature = meta and meta.reagentSignature
+  if meta and addon.personal.AllReagentsPresent_AnyQuality(meta) then
+    local results = addon.personal.ComputeOrderSkillDifficulty(meta)
+    if results and results.skill and results.difficulty then
+      if results.skill >= results.difficulty then
+        prefix = "Max"
+      else
+        prefix = "Low"
+      end
+      cache = {
+        prefix = prefix,
+        signature = signature,
+        skill = results.skill,
+        difficulty = results.difficulty,
+        computed = true,
+      }
+    end
+  end
+
+  if cache then
+    addon._porcOrderQualityCacheByID[order.orderID] = cache
+  else
+    addon._porcOrderQualityCacheByID[order.orderID] = {
+      prefix = prefix,
+      signature = signature,
+      computed = false,
+    }
+  end
+
+  return (cache and cache.prefix) or prefix or "Nodata"
 end
 
 function addon.personal.IsSparkItemID(itemID)

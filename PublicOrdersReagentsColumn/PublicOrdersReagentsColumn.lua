@@ -118,6 +118,7 @@ local PORC_GetOrderCustomerGUID           = addon.personal.GetOrderCustomerGUID
 local PORC_GetFactionFromGUID             = addon.personal.GetFactionFromGUID
 local PORC_GetSenderNameFromOrder         = addon.personal.GetSenderNameFromOrder
 local PORC_OppositeFaction                = addon.personal.OppositeFaction
+local PORC_GetSenderQualityPrefix         = addon.personal.GetSenderQualityPrefix
 local PORC_GetFactionFromOrderFlags       = addon.personal.GetFactionFromOrderFlags
 local PORC_RequestFactionViaWhisper       = addon.personal.RequestFactionViaWhisper
 local PORC_RefreshVisibleSenderLabels     = addon.personal.RefreshVisibleSenderLabels
@@ -282,7 +283,8 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
           fs:SetFont(fnt, math.floor((fsize or 14) * 1.5 + 0.5), fflags)
           local facTxt  = faction or "?"
           local nameTxt = senderName or "Unknown"
-          fs:SetText(string.format("From: %s (%s)", nameTxt, facTxt))
+          local prefix  = PORC_GetSenderQualityPrefix(order) or "Nodata"
+          fs:SetText(string.format("%s - %s (%s)", prefix, nameTxt, facTxt))
           fs:Show()
           if not faction then
             local guid = PORC_GetOrderCustomerGUID(order)
@@ -542,7 +544,8 @@ EventUtil.ContinueOnAddOnLoaded("Blizzard_Professions", function()
         fs:SetFont(fnt, math.floor((fsize or 14) * 1.5 + 0.5), fflags)
         local facTxt  = faction or "?"
         local nameTxt = senderName or "Unknown"
-        fs:SetText(string.format("From: %s (%s)", nameTxt, facTxt))
+        local prefix  = PORC_GetSenderQualityPrefix(order) or "Nodata"
+        fs:SetText(string.format("%s - %s (%s)", prefix, nameTxt, facTxt))
         fs:Show()
         if not faction then
           local guid = PORC_GetOrderCustomerGUID(order)
