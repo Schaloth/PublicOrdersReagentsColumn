@@ -63,7 +63,26 @@ end
 -- Rank-3 (en yüksek kalite) fiyatı döndürür; yoksa nil.
 local function PORC_GetHighestQualityPrice(reagentData)
   if not addon.PORC_HasAuctionator or not addon.PORC_HasAuctionator() then return nil end
-  if not reagentData or not reagentData.reagents or #reagentData.reagents == 0 then return nil end
+  if not reagentData then return nil end
+
+  local function getPrice(itemID)
+    if addon.PORC_GetPriceByItemID then
+      return addon.PORC_GetPriceByItemID(itemID)
+    end
+    if not itemID then return nil end
+    local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, "NoMatsNoMake", itemID)
+    if ok and type(price) == "number" then
+      return price
+    end
+    return nil
+  end
+
+  if reagentData._porcBestItemID then
+    local bestPrice = getPrice(reagentData._porcBestItemID)
+    if bestPrice then return bestPrice end
+  end
+
+  if not reagentData.reagents or #reagentData.reagents == 0 then return nil end
 
   local bestIndex, bestQ = nil, -1
   for i, choice in ipairs(reagentData.reagents) do
@@ -75,11 +94,7 @@ local function PORC_GetHighestQualityPrice(reagentData)
   local choice = reagentData.reagents[bestIndex]
   if not choice or not choice.itemID then return nil end
 
-  local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, "NoMatsNoMake", choice.itemID)
-  if ok and type(price) == "number" then
-    return price
-  end
-  return nil
+  return getPrice(choice.itemID)
 end
 
 -- Patron vurgusu için sabitler
@@ -374,7 +389,7 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
         do
           local unitPrice
           if self.orderType == Enum.CraftingOrderType.Personal then
-            unitPrice = PORC_GetHighestQualityPrice(reagentData) or addon.PORC_GetCheapestChoicePrice(reagentData)
+            unitPrice = PORC_GetHighestQualityPrice(reagentData)
           else
             unitPrice = addon.PORC_GetCheapestChoicePrice(reagentData)
           end
