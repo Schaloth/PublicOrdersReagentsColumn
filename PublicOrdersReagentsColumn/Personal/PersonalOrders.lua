@@ -7,6 +7,8 @@ local addonName, addon = ...
 addon.personal = addon.personal or {}
 
 -- ==== Sender/Faction constants ====
+local PROFESSION_STAT_SKILL = Enum and Enum.ProfessionStatType and Enum.ProfessionStatType.Skill
+
 local RACE_TO_FACTION = {
   -- Alliance
   Human = "Alliance", Dwarf = "Alliance", NightElf = "Alliance", Gnome = "Alliance",
@@ -102,11 +104,13 @@ function addon.personal.RefreshVisibleSenderLabels()
       local commCell = row.cells and row.cells[3]
       local order    = commCell and commCell.rowData and commCell.rowData.option
       if order and commCell and commCell._porcSenderFS then
+        addon.personal.RecordOrderMeta(order)
         local guid = addon.personal.GetOrderCustomerGUID(order)
         local cached = guid and addon._porcFactionByGUID[guid]
         if cached then
           local nameTxt = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
-          commCell._porcSenderFS:SetText(string.format("From: %s (%s)", nameTxt, cached))
+          local prefix = addon.personal.GetPersonalOrderPowerPrefix(order) or "Nodata"
+          commCell._porcSenderFS:SetText(string.format("%s - %s (%s)", prefix, nameTxt, cached))
         end
       end
     end
@@ -138,6 +142,16 @@ end
 
 function addon.personal.RecordOrderMeta(order)
   if not order or not order.orderID then return end
+  local hasAllRequired = false
+  do
+    local ok, result = pcall(addon.personal.AllReagentsPresent_AnyQuality, order)
+    if ok and result then hasAllRequired = true end
+  end
+  local optionalCopy, finishingCopy
+  if hasAllRequired then
+    optionalCopy  = addon.personal.CopyProvidedReagents(order.optionalReagents)
+    finishingCopy = addon.personal.CopyProvidedReagents(order.finishingReagents)
+  end
   addon._porcOrderMetaByID[order.orderID] = {
     sender    = addon.personal.GetSenderNameFromOrder(order),
     faction   = addon.personal.GetFactionSmart(order),
@@ -146,7 +160,165 @@ function addon.personal.RecordOrderMeta(order)
     spellID   = order.spellID,
     isRecraft = order.isRecraft,
     provided  = addon.personal.CopyProvidedReagents(order.reagents),
+    optional  = optionalCopy,
+    finishing = finishingCopy,
+    hasAllRequired = hasAllRequired,
+    orderID  = order.orderID,
   }
+end
+
+local function safeCall(fn, ...)
+  if type(fn) ~= "function" then return nil end
+  local ok, result = pcall(fn, ...)
+  if not ok then return nil end
+  return result
+end
+
+local function extractNumber(tbl, keys)
+  if type(tbl) ~= "table" then return nil end
+  for _, key in ipairs(keys) do
+    local v = tbl[key]
+    if type(v) == "number" then
+      return v
+    end
+  end
+  return nil
+end
+
+local function extractSkillFromOperationInfo(info)
+  if type(info) ~= "table" then return nil end
+  local skill = extractNumber(info, {"skill", "skillLevel", "professionSkillLevel", "baseSkill", "baseSkillLevel"})
+  if skill then return skill end
+
+  local psi = info.professionSkillLineInfo
+  if type(psi) == "table" then
+    skill = extractNumber(psi, {"skillLevel", "skillLineRank", "currentSkillRank", "skillLineSkill"})
+    if skill then return skill end
+    if type(psi.currentSkill) == "table" then
+      skill = extractNumber(psi.currentSkill, {"skill", "skillLevel", "value"})
+      if skill then return skill end
+    end
+  end
+
+  if type(info.professionStats) == "table" and PROFESSION_STAT_SKILL then
+    for _, stat in pairs(info.professionStats) do
+      local tag = stat and stat.professionStat
+      if tag == PROFESSION_STAT_SKILL and type(stat) == "table" then
+        local v = extractNumber(stat, {"value", "amount"})
+        if v then
+          skill = (skill or 0) + v
+        end
+      end
+    end
+    if skill then return skill end
+  end
+
+  return nil
+end
+
+local function extractDifficultyFromOperationInfo(info)
+  if type(info) ~= "table" then return nil end
+
+  local difficulty = extractNumber(info, {"highestDifficulty", "maxDifficulty", "difficulty", "recipeDifficulty"})
+  if difficulty then return difficulty end
+
+  local base = extractNumber(info, {"baseDifficulty"})
+  local bonus = extractNumber(info, {"bonusDifficulty"})
+  if base and bonus then
+    return base + bonus
+  end
+  if base then return base end
+
+  local thresholds = info.qualityThresholds or info.qualityRequirementThresholds
+  if type(thresholds) == "table" then
+    difficulty = thresholds[#thresholds]
+    if type(difficulty) == "number" then
+      return difficulty
+    end
+  end
+
+  return nil
+end
+
+local function getOperationInfoFromMeta(meta)
+  if not meta or not meta.spellID then return nil end
+
+  local orderID = meta.orderID
+  if C_TradeSkillUI then
+    if C_TradeSkillUI.GetCraftingOperationInfoForOrder and orderID then
+      local info = safeCall(C_TradeSkillUI.GetCraftingOperationInfoForOrder, orderID, meta.isRecraft, true)
+      if type(info) == "table" and (info.baseDifficulty or info.skillLevel or info.professionSkillLineInfo) then
+        return info
+      end
+      info = safeCall(C_TradeSkillUI.GetCraftingOperationInfoForOrder, orderID, meta.isRecraft)
+      if type(info) == "table" and (info.baseDifficulty or info.skillLevel or info.professionSkillLineInfo) then
+        return info
+      end
+      info = safeCall(C_TradeSkillUI.GetCraftingOperationInfoForOrder, orderID)
+      if type(info) == "table" and (info.baseDifficulty or info.skillLevel or info.professionSkillLineInfo) then
+        return info
+      end
+    end
+
+    if C_TradeSkillUI.GetCraftingOperationInfo then
+      local attempts = {}
+      local provided = addon.personal.CopyProvidedReagents(meta.provided)
+      local optional = addon.personal.CopyProvidedReagents(meta.optional)
+      local finishing = addon.personal.CopyProvidedReagents(meta.finishing)
+
+      table.insert(attempts, {meta.spellID, meta.isRecraft, provided, optional, finishing, true, orderID})
+      table.insert(attempts, {meta.spellID, meta.isRecraft, provided, optional, finishing, orderID})
+      table.insert(attempts, {meta.spellID, meta.isRecraft, provided, optional, finishing})
+      table.insert(attempts, {meta.spellID, provided, optional, finishing, true, orderID})
+      table.insert(attempts, {meta.spellID, provided, optional, finishing, true})
+      table.insert(attempts, {meta.spellID, provided, optional, finishing})
+      table.insert(attempts, {meta.spellID, orderID})
+
+      for _, args in ipairs(attempts) do
+        local info = safeCall(C_TradeSkillUI.GetCraftingOperationInfo, unpack(args))
+        if type(info) == "table" and (info.baseDifficulty or info.skillLevel or info.professionSkillLineInfo) then
+          return info
+        end
+      end
+    end
+  end
+
+  return nil
+end
+
+function addon.personal.GetPersonalOrderPowerPrefix(order)
+  if not order or not order.orderID then return "Nodata" end
+  local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[order.orderID]
+  if not meta then return "Nodata" end
+  if not meta.hasAllRequired then
+    local ok, result = pcall(addon.personal.AllReagentsPresent_AnyQuality, meta)
+    if ok and result then
+      meta.hasAllRequired = true
+      if not meta.optional then
+        meta.optional = addon.personal.CopyProvidedReagents(order.optionalReagents)
+      end
+      if not meta.finishing then
+        meta.finishing = addon.personal.CopyProvidedReagents(order.finishingReagents)
+      end
+    else
+      return "Nodata"
+    end
+  end
+
+  local opInfo = getOperationInfoFromMeta(meta)
+  if type(opInfo) ~= "table" then return "Nodata" end
+
+  local difficulty = extractDifficultyFromOperationInfo(opInfo)
+  local skill = extractSkillFromOperationInfo(opInfo)
+  if type(difficulty) ~= "number" or type(skill) ~= "number" then
+    return "Nodata"
+  end
+
+  if skill >= difficulty then
+    return "Max"
+  else
+    return "Low"
+  end
 end
 
 function addon.personal.GetItemNameSafe(itemID)
