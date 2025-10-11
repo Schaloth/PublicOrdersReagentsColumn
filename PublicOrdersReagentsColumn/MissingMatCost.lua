@@ -21,6 +21,11 @@ local function _getPriceByItemID(itemID)
   end
 end
 
+function addon.PORC_GetPriceByItemID(itemID)
+  if not itemID then return nil end
+  return _getPriceByItemID(itemID)
+end
+
 -- Bir reagent slotunda birden çok “choice” olabilir (kalite varyantı vb).
 function addon.PORC_GetCheapestChoicePrice(reagentData)
   local best
