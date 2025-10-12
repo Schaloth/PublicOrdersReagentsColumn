@@ -137,6 +137,7 @@ local PORC_GetCommissionCopper            = addon.personal.GetCommissionCopper
 local PORC_AllRequiredPresent_HQ          = addon.personal.AllRequiredPresent_HQ
 local PORC_IsOnlyAcuityMissing_HQ         = addon.personal.IsOnlyAcuityMissing_HQ
 local PORC_ShouldGreenHighlight           = addon.personal.ShouldGreenHighlight
+local PORC_LogPersonalOrderChat           = addon.personal.LogPersonalOrderChat
 
 -- === Render ===
 local function showGeneric(self, orders, browseType, offset, isSorted)
@@ -176,6 +177,12 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
   for _, row in ipairs(rows) do
     local skillLineAbilityID = row.rowData.option.skillLineAbilityID
     local recipeInfo = C_TradeSkillUI.GetRecipeInfoForSkillLineAbility(skillLineAbilityID)
+    if self.orderType == Enum.CraftingOrderType.Personal then
+      local orderForChat = row.rowData and row.rowData.option
+      if orderForChat then
+        PORC_LogPersonalOrderChat(orderForChat, recipeInfo)
+      end
+    end
     local errorTexture = row.ErrorTexture or row:CreateTexture(nil, "OVERLAY")
     row.ErrorTexture = errorTexture
     errorTexture:SetPoint("TOPLEFT", row, "TOPLEFT")

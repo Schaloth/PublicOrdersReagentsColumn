@@ -32,6 +32,9 @@ addon._porcKnownSparkIDs = addon._porcKnownSparkIDs or {
 }
 addon._porcSparkCache = addon._porcSparkCache or {}
 addon._porcHeraldryCache = addon._porcHeraldryCache or {}
+addon._porcPersonalChatLogged = addon._porcPersonalChatLogged or {}
+
+local PERSONAL_CHAT_LOGGED = addon._porcPersonalChatLogged
 
 function addon.personal.GetOrderCustomerGUID(order)
   if not order then return nil end
@@ -145,8 +148,169 @@ function addon.personal.RecordOrderMeta(order)
     orderType = order.orderType,
     spellID   = order.spellID,
     isRecraft = order.isRecraft,
+    skillLineAbilityID = order.skillLineAbilityID,
     provided  = addon.personal.CopyProvidedReagents(order.reagents),
   }
+end
+
+-- ==== Personal order chat logging helpers ====
+
+local ITEM_ID_KEYS = { "itemID", "itemId", "reagentID", "reagentId", "id" }
+local NESTED_ITEM_KEYS = { "item", "reagent", "addedItem", "itemInfo", "itemData", "optionalReagent", "reagentItem", "itemInstance" }
+local QUANTITY_KEYS = { "quantity", "qty", "amount", "numAvailable", "num", "quantityRequired", "quantityProvided" }
+
+local function ExtractItemIDAndQuantity(entry)
+  if type(entry) ~= "table" then return nil, 0 end
+
+  local function readFromTable(tbl, keys)
+    for _, key in ipairs(keys) do
+      local value = tbl[key]
+      if type(value) == "number" and value > 0 then
+        return value
+      end
+    end
+    return nil
+  end
+
+  local itemID = readFromTable(entry, ITEM_ID_KEYS)
+  if not itemID then
+    for _, nestedKey in ipairs(NESTED_ITEM_KEYS) do
+      local nested = entry[nestedKey]
+      if type(nested) == "table" then
+        itemID = readFromTable(nested, ITEM_ID_KEYS)
+        if itemID then break end
+      end
+    end
+  end
+  if not itemID then return nil, 0 end
+
+  local function readQuantity(tbl)
+    for _, key in ipairs(QUANTITY_KEYS) do
+      local value = tbl[key]
+      if type(value) == "number" then
+        return value
+      elseif type(value) == "string" then
+        local num = tonumber(value)
+        if num then return num end
+      end
+    end
+    return nil
+  end
+
+  local quantity = readQuantity(entry)
+  if not quantity then
+    for _, nestedKey in ipairs(NESTED_ITEM_KEYS) do
+      local nested = entry[nestedKey]
+      if type(nested) == "table" then
+        quantity = readQuantity(nested)
+        if quantity then break end
+      end
+    end
+  end
+
+  if not quantity or quantity <= 0 then quantity = 1 end
+
+  return itemID, quantity
+end
+
+local function BuildItemQuantityList(...)
+  local aggregated = {}
+  for i = 1, select("#", ...) do
+    local list = select(i, ...)
+    if type(list) == "table" then
+      for _, entry in pairs(list) do
+        local itemID, quantity = ExtractItemIDAndQuantity(entry)
+        if itemID and quantity and quantity > 0 then
+          aggregated[itemID] = (aggregated[itemID] or 0) + quantity
+        end
+      end
+    end
+  end
+
+  local ordered = {}
+  for itemID, quantity in pairs(aggregated) do
+    local name = addon.personal.GetItemNameSafe(itemID) or ("#" .. tostring(itemID))
+    table.insert(ordered, { name = name, quantity = quantity })
+  end
+  table.sort(ordered, function(a, b)
+    if a.name == b.name then
+      return a.quantity < b.quantity
+    end
+    return a.name < b.name
+  end)
+
+  local segments = {}
+  for _, entry in ipairs(ordered) do
+    table.insert(segments, string.format("%dx %s", entry.quantity, entry.name))
+  end
+
+  return table.concat(segments, ", ")
+end
+
+local function ResolveOrderItemName(order, recipeInfo)
+  if not order then return "Unknown Item" end
+
+  local name
+  if recipeInfo then
+    name = recipeInfo.itemName or recipeInfo.name or recipeInfo.recipeName
+  end
+  if not name and order.skillLineAbilityID and C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfoForSkillLineAbility then
+    local ok, info = pcall(C_TradeSkillUI.GetRecipeInfoForSkillLineAbility, order.skillLineAbilityID)
+    if ok and info then
+      name = info.itemName or info.name or info.recipeName
+    end
+  end
+  if not name and order.outputItemID then
+    name = addon.personal.GetItemNameSafe(order.outputItemID)
+  end
+  if not name and order.outputItem and order.outputItem.itemID then
+    name = addon.personal.GetItemNameSafe(order.outputItem.itemID)
+  end
+  if not name and order.recraftItem and order.recraftItem.itemID then
+    name = addon.personal.GetItemNameSafe(order.recraftItem.itemID)
+  end
+  if not name and order.targetItemID then
+    name = addon.personal.GetItemNameSafe(order.targetItemID)
+  end
+  if not name and order.itemID then
+    name = addon.personal.GetItemNameSafe(order.itemID)
+  end
+  if not name and order.recipeName then
+    name = order.recipeName
+  end
+  if not name and order.itemName then
+    name = order.itemName
+  end
+  if not name and order.name then
+    name = order.name
+  end
+
+  return name or "Unknown Item"
+end
+
+function addon.personal.LogPersonalOrderChat(order, recipeInfo)
+  if not order or order.orderType ~= Enum.CraftingOrderType.Personal then return end
+  if not order.orderID then return end
+  if PERSONAL_CHAT_LOGGED[order.orderID] then return end
+
+  local chatFrame = DEFAULT_CHAT_FRAME
+  if not chatFrame or not chatFrame.AddMessage then return end
+
+  local itemName = ResolveOrderItemName(order, recipeInfo)
+  local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+  chatFrame:AddMessage(string.format("%s: %s", itemName, senderName))
+
+  local requiredLine = BuildItemQuantityList(order.reagents)
+  if requiredLine ~= "" then
+    chatFrame:AddMessage("Reagents: " .. requiredLine)
+  end
+
+  local optionalLine = BuildItemQuantityList(order.optionalReagents, order.finishingReagents, order.modifiers)
+  if optionalLine ~= "" then
+    chatFrame:AddMessage("Optional Reagents: " .. optionalLine)
+  end
+
+  PERSONAL_CHAT_LOGGED[order.orderID] = true
 end
 
 function addon.personal.GetItemNameSafe(itemID)
