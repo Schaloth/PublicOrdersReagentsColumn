@@ -96,9 +96,18 @@ end
 local function SummarizeOrderFields(order, meta)
     local keys = {}
     local function present(k)
-        if type(order[k])=="table" and next(order[k]) then table.insert(keys, k.."#"..tostring(#order[k])) end
+        if type(order[k]) == "table" and next(order[k]) then
+            table.insert(keys, k .. "#" .. tostring(#order[k]))
+        end
     end
-    present("reagentItems"); present("reagents"); present("customerReagents"); present("customerProvidedReagents")
+    present("reagentItems")
+    present("reagents")
+    present("customerReagents")
+    present("customerProvidedReagents")
+    present("optionalReagents")
+    present("finishingReagents")
+    present("modifiers")
+    present("salvagedReagents")
     local metaCount=0
     if meta and type(meta.provided)=="table" then
         metaCount = #meta.provided
@@ -106,8 +115,17 @@ local function SummarizeOrderFields(order, meta)
     end
     if #keys==0 then table.insert(keys,"-") end
     local ordProv=0
-    local function addCount(t) if type(t)=="table" then ordProv = ordProv + #t end end
-    addCount(order.reagentItems); addCount(order.reagents); addCount(order.customerReagents); addCount(order.customerProvidedReagents)
+    local function addCount(t)
+        if type(t) == "table" then ordProv = ordProv + #t end
+    end
+    addCount(order.reagentItems)
+    addCount(order.reagents)
+    addCount(order.customerReagents)
+    addCount(order.customerProvidedReagents)
+    addCount(order.optionalReagents)
+    addCount(order.finishingReagents)
+    addCount(order.modifiers)
+    addCount(order.salvagedReagents)
     ordProv = ordProv + metaCount
     return table.concat(keys,","), ordProv
 end
@@ -268,18 +286,32 @@ local function BuildReagents(order, meta, slotStatsOut)
             if slotIndex then pushSlotted(itemID, qty, slotIndex, qh) else addPool(itemID, qty, qh) end
         end
     end
-    for _, key in ipairs({ "reagents", "customerReagents", "customerProvidedReagents" }) do
-        local t = order[key]
-        if type(t) == "table" then
-            for _, r in ipairs(t) do
-                local rr = r.reagent or r
-                local itemID = rr and (rr.itemID or (rr.item and rr.item.itemID)) or r.itemID or (r.item and r.item.itemID)
-                local qty = rr and (rr.quantity or rr.amount) or r.quantity or r.amount or 1
-                local slotIndex = r.slotIndex or rr and rr.slotIndex or r.dataSlotIndex or rr and rr.dataSlotIndex
-                local qh = extractQual(r, rr)
-                if slotIndex then pushSlotted(itemID, qty, slotIndex, qh) else addPool(itemID, qty, qh) end
+    local function ingestList(list)
+        if type(list) ~= "table" then return end
+        for _, r in ipairs(list) do
+            local rr = r.reagent or r.item or r
+            local itemID = r.itemID or (r.item and r.item.itemID) or (rr and (rr.itemID or (rr.item and rr.item.itemID)))
+            local qty = r.quantity or r.amount or (rr and (rr.quantity or rr.amount)) or r.quantityRequired or 1
+            local slotIndex = r.slotIndex or r.dataSlotIndex or (rr and (rr.slotIndex or rr.dataSlotIndex))
+            local qh = extractQual(r, rr)
+            if slotIndex then
+                pushSlotted(itemID, qty, slotIndex, qh)
+            else
+                addPool(itemID, qty, qh)
             end
         end
+    end
+
+    for _, key in ipairs({
+        "reagents",
+        "customerReagents",
+        "customerProvidedReagents",
+        "optionalReagents",
+        "finishingReagents",
+        "modifiers",
+        "salvagedReagents",
+    }) do
+        ingestList(order[key])
     end
     if meta and type(meta.provided) == "table" then
         for _, r in ipairs(meta.provided) do
