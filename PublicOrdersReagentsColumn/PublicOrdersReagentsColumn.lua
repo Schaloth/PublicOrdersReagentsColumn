@@ -124,6 +124,7 @@ local PORC_RefreshVisibleSenderLabels     = addon.personal.RefreshVisibleSenderL
 local PORC_GetFactionSmart                = addon.personal.GetFactionSmart
 local PORC_CopyProvidedReagents           = addon.personal.CopyProvidedReagents
 local PORC_RecordOrderMeta                = addon.personal.RecordOrderMeta
+local PORC_LogExpectedQualityForOrder     = addon.personal.LogExpectedQualityForOrder
 local PORC_GetItemNameSafe                = addon.personal.GetItemNameSafe
 local PORC_IsSparkItemID                  = addon.personal.IsSparkItemID
 local PORC_IsHeraldryItemID               = addon.personal.IsHeraldryItemID
@@ -265,6 +266,7 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
         local order    = commCell and commCell.rowData and commCell.rowData.option
         if order then
           PORC_RecordOrderMeta(order) -- decline sırasında kullanmak için meta önbelleğe al
+		  PORC_LogExpectedQualityForOrder(order)
           local senderName = PORC_GetSenderNameFromOrder(order)
           local faction    = PORC_GetFactionSmart(order)
           if not commCell._porcSenderFS then
@@ -530,6 +532,7 @@ EventUtil.ContinueOnAddOnLoaded("Blizzard_Professions", function()
       local order = rowData and rowData.option
       if order then
         PORC_RecordOrderMeta(order)
+		PORC_LogExpectedQualityForOrder(order)
         local senderName = PORC_GetSenderNameFromOrder(order)
         local faction    = PORC_GetFactionSmart(order)
         if not self._porcSenderFS then

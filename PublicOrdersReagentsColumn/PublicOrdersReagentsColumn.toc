@@ -42,6 +42,7 @@ Locales\zhCN.lua
 
 ## Personal orders module (new)
 Personal\PersonalOrders.lua
+Personal\PersonalExpectedQuality.lua
 
 ## Icons on crafting orders module
 PublicOrdersReagentsColumn.lua
