@@ -125,6 +125,7 @@ local PORC_GetFactionSmart                = addon.personal.GetFactionSmart
 local PORC_CopyProvidedReagents           = addon.personal.CopyProvidedReagents
 local PORC_RecordOrderMeta                = addon.personal.RecordOrderMeta
 local PORC_GetItemNameSafe                = addon.personal.GetItemNameSafe
+local PORC_LogPersonalOrder               = addon.personal.LogPersonalOrder
 local PORC_IsSparkItemID                  = addon.personal.IsSparkItemID
 local PORC_IsHeraldryItemID               = addon.personal.IsHeraldryItemID
 local PORC_IsNeverMissingItemID           = addon.personal.IsNeverMissingItemID
@@ -298,6 +299,9 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
     -- Reagents / missing cost
     cell = row.cells[4]
     local orderOpt = cell.rowData.option
+    if self.orderType == Enum.CraftingOrderType.Personal then
+      PORC_LogPersonalOrder(orderOpt, recipeInfo and recipeInfo.name)
+    end
     PORC_RecordOrderMeta(orderOpt) -- güvence
     local textField = cell.Text
     textField:Hide(); textFields[textField] = true

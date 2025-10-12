@@ -32,6 +32,7 @@ addon._porcKnownSparkIDs = addon._porcKnownSparkIDs or {
 }
 addon._porcSparkCache = addon._porcSparkCache or {}
 addon._porcHeraldryCache = addon._porcHeraldryCache or {}
+addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
 
 function addon.personal.GetOrderCustomerGUID(order)
   if not order then return nil end
@@ -134,6 +135,110 @@ function addon.personal.CopyProvidedReagents(reagents)
     table.insert(out, e)
   end
   return out
+end
+
+local function getReagentItemID(entry)
+  if type(entry) ~= "table" then return nil end
+  return entry.itemID
+      or (entry.item and entry.item.itemID)
+      or (entry.reagent and entry.reagent.itemID)
+      or entry.reagentID
+      or nil
+end
+
+local function getReagentQuantity(entry)
+  if type(entry) ~= "table" then return 0 end
+  local qty = entry.quantity
+           or (entry.item and entry.item.quantity)
+           or (entry.reagent and (entry.reagent.quantity or entry.reagent.amount))
+           or entry.amount
+           or entry.quantityRequired
+           or 0
+  qty = tonumber(qty) or 0
+  if qty <= 0 then qty = 1 end
+  return qty
+end
+
+local function getReagentQuality(entry)
+  if type(entry) ~= "table" then return nil end
+  return entry.quality
+      or (entry.item and entry.item.quality)
+      or (entry.reagent and entry.reagent.quality)
+      or nil
+end
+
+local function buildReagentText(entry)
+  local itemID = getReagentItemID(entry)
+  if not itemID then return nil end
+
+  local qty = getReagentQuantity(entry)
+  local quality = getReagentQuality(entry)
+  local name = addon.personal.GetItemNameSafe(itemID) or string.format("Item %d", itemID)
+
+  if quality and quality > 0 then
+    name = string.format("Rank %d %s", quality, name)
+  end
+
+  return string.format("%dx %s", qty, name)
+end
+
+local function appendReagentTexts(into, list)
+  if type(list) ~= "table" then return end
+  for _, entry in ipairs(list) do
+    local text = buildReagentText(entry)
+    if text then table.insert(into, text) end
+  end
+end
+
+local function joinOrNone(parts)
+  if #parts == 0 then return "None" end
+  return table.concat(parts, ", ")
+end
+
+function addon.personal.LogPersonalOrder(order, recipeName)
+  if not order then return end
+
+  local id = order.orderID
+  if id and addon._porcLoggedPersonalOrders[id] then return end
+  if id then addon._porcLoggedPersonalOrders[id] = true end
+
+  local sender = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+  local itemName = recipeName
+  if not itemName or itemName == "" then
+    if order.spellID then
+      local info = C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo(order.spellID)
+      if info and info.name and info.name ~= "" then
+        itemName = info.name
+      end
+    end
+  end
+  if not itemName or itemName == "" then
+    local outputID = order.outputItemID or order.skillLineAbilityID
+    if outputID then
+      local ok, name = pcall(C_Item and C_Item.GetItemNameByID or function() end, outputID)
+      if ok and name and name ~= "" then
+        itemName = name
+      end
+    end
+  end
+  if not itemName or itemName == "" then
+    itemName = "Personal Order"
+  end
+
+  local requiredParts = {}
+  appendReagentTexts(requiredParts, order.reagents)
+
+  local optionalParts = {}
+  appendReagentTexts(optionalParts, order.optionalReagents)
+  appendReagentTexts(optionalParts, order.finishingReagents)
+  appendReagentTexts(optionalParts, order.modifiers)
+
+  local requiredText = joinOrNone(requiredParts)
+  local optionalText = joinOrNone(optionalParts)
+
+  print(string.format("%s: %s", itemName, sender))
+  print("Reagents: " .. requiredText)
+  print("Optional Reagents: " .. optionalText)
 end
 
 function addon.personal.RecordOrderMeta(order)
