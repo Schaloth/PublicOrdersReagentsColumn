@@ -159,6 +159,183 @@ function addon.personal.GetItemNameSafe(itemID)
   return nil
 end
 
+addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
+
+local function extractReagentIdentity(reagent)
+  if type(reagent) ~= "table" then return nil end
+
+  local itemID = reagent.itemID
+                  or (reagent.item and reagent.item.itemID)
+                  or (reagent.reagent and reagent.reagent.itemID)
+                  or reagent.reagentID
+                  or reagent.id
+  local quantity = reagent.quantity
+                  or (reagent.item and reagent.item.quantity)
+                  or (reagent.reagent and reagent.reagent.quantity)
+                  or reagent.quantityRequired
+                  or reagent.amount
+  if type(quantity) ~= "number" then quantity = tonumber(quantity) end
+  if quantity and quantity < 0 then quantity = 0 end
+
+  local name = reagent.itemName
+               or (reagent.item and reagent.item.itemName)
+               or (reagent.reagent and reagent.reagent.itemName)
+               or reagent.name
+               or reagent.text
+  if (not name or name == "") and itemID then
+    name = addon.personal.GetItemNameSafe(itemID)
+  end
+
+  return itemID, name, quantity
+end
+
+local function buildReagentStringList(list)
+  local aggregate, order = {}, {}
+  if type(list) ~= "table" then return order end
+
+  for _, reagent in ipairs(list) do
+    local itemID, name, quantity = extractReagentIdentity(reagent)
+    if itemID or (name and name ~= "") then
+      local key = itemID or name or tostring(reagent)
+      if not aggregate[key] then
+        aggregate[key] = { qty = 0, hasQuantity = false, name = name }
+        table.insert(order, key)
+      end
+      local entry = aggregate[key]
+      if name and name ~= "" and not entry.name then
+        entry.name = name
+      end
+      if quantity and quantity > 0 then
+        entry.qty = entry.qty + quantity
+        entry.hasQuantity = true
+      end
+    end
+  end
+
+  local strings = {}
+  for _, key in ipairs(order) do
+    local entry = aggregate[key]
+    local displayName = entry.name
+    if (not displayName or displayName == "") and type(key) == "number" then
+      displayName = addon.personal.GetItemNameSafe(key)
+    end
+    if not displayName or displayName == "" then
+      displayName = tostring(key)
+    end
+
+    if entry.hasQuantity and entry.qty > 0 then
+      table.insert(strings, string.format("%dx %s", entry.qty, displayName))
+    else
+      table.insert(strings, displayName)
+    end
+  end
+
+  return strings
+end
+
+local function collectOptionalReagents(order)
+  local optional = {}
+  local function append(list)
+    local parts = buildReagentStringList(list)
+    for _, text in ipairs(parts) do
+      table.insert(optional, text)
+    end
+  end
+
+  if not order then return optional end
+  append(order.optionalReagents)
+  append(order.finishingReagents)
+  append(order.modifiers)
+  append(order.salvagedReagents)
+
+  return optional
+end
+
+local function getOrderItemName(order)
+  if not order then return nil end
+  if order.spellID and C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo then
+    local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, order.spellID)
+    if ok and info and info.name and info.name ~= "" then
+      return info.name
+    end
+  end
+
+  local candidateIDs = {
+    order.outputItemID,
+    order.itemID,
+    order.professionItemID,
+  }
+  for _, cid in ipairs(candidateIDs) do
+    local name = addon.personal.GetItemNameSafe(cid)
+    if name and name ~= "" then
+      return name
+    end
+  end
+
+  if type(order.itemLink) == "string" and order.itemLink ~= "" then
+    return order.itemLink
+  end
+  if type(order.name) == "string" and order.name ~= "" then
+    return order.name
+  end
+
+  return nil
+end
+
+function addon.personal.BuildPersonalOrderLogLines(order)
+  if not order then return nil end
+
+  local itemName = getOrderItemName(order) or "Unknown Item"
+  local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+
+  local lines = {}
+  table.insert(lines, string.format("%s: %s", itemName, senderName))
+
+  local providedStrings = buildReagentStringList(order.reagents)
+  if #providedStrings > 0 then
+    table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
+  else
+    table.insert(lines, "Reagents: (none provided)")
+  end
+
+  local optionalStrings = collectOptionalReagents(order)
+  if #optionalStrings > 0 then
+    table.insert(lines, "Optional Reagents: " .. table.concat(optionalStrings, ", "))
+  end
+
+  return lines
+end
+
+function addon.personal.MaybeLogPersonalOrder(order)
+  if not order then return end
+
+  local cacheKey = order.orderID or order.orderId or order.id
+  if not cacheKey then
+    local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+    local spellKey = order.spellID or order.recipeID or order.skillLineAbilityID or order.outputItemID or order.itemID or 0
+    local timeKey = order.creationTime or order.expirationTime or order.expiration or order.timeRemaining or 0
+    cacheKey = string.format("anon:%s:%s:%s", tostring(senderName), tostring(spellKey), tostring(timeKey))
+  end
+
+  if cacheKey and addon._porcLoggedPersonalOrders[cacheKey] then return end
+
+  local frame = DEFAULT_CHAT_FRAME
+  if not frame or type(frame.AddMessage) ~= "function" then return end
+
+  local lines = addon.personal.BuildPersonalOrderLogLines(order)
+  if not lines or #lines == 0 then return end
+
+  if cacheKey then
+    addon._porcLoggedPersonalOrders[cacheKey] = true
+  end
+
+  for _, line in ipairs(lines) do
+    if line and line ~= "" then
+      frame:AddMessage(line)
+    end
+  end
+end
+
 -- Bütün olası listelerden (meta.provided, order.reagents, optional/finishing/modifiers/salvaged)
 -- itemID -> toplam miktar haritası döndürür.
 function addon.personal.BuildProvidedByItem(obj)
