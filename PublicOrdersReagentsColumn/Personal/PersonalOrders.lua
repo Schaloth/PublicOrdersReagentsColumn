@@ -6,6 +6,8 @@
 local addonName, addon = ...
 addon.personal = addon.personal or {}
 
+addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
+
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
   -- Alliance
@@ -157,6 +159,184 @@ function addon.personal.GetItemNameSafe(itemID)
   end
   if name and name ~= "" then return name end
   return nil
+end
+
+local function getOrderKey(order)
+  if not order then return nil end
+  return order.orderID or order.craftingOrderID or order.orderId or tostring(order)
+end
+
+local function ensureItemData(itemID)
+  if not itemID then return end
+  if C_Item and C_Item.RequestLoadItemDataByID then
+    pcall(C_Item.RequestLoadItemDataByID, itemID)
+  end
+end
+
+local function extractQuantity(reagent)
+  local qty = reagent and (reagent.quantity
+    or (reagent.reagent and reagent.reagent.quantity)
+    or (reagent.item and reagent.item.quantity)
+    or reagent.quantityRequired
+    or reagent.amount
+    or reagent.required)
+  qty = tonumber(qty)
+  if qty and qty > 0 then return qty end
+  return nil
+end
+
+local function extractItemID(reagent)
+  if not reagent then return nil end
+  return reagent.itemID
+    or (reagent.item and reagent.item.itemID)
+    or (reagent.reagent and reagent.reagent.itemID)
+    or reagent.reagentID
+end
+
+local function extractName(reagent, itemID)
+  if not reagent then return nil end
+  local name = reagent.itemName
+    or (reagent.reagent and reagent.reagent.itemName)
+    or (reagent.item and reagent.item.itemName)
+    or (reagent.name)
+  if name and name ~= "" then return name end
+  if reagent.itemLink then
+    local linkName = GetItemInfo(reagent.itemLink)
+    if linkName and linkName ~= "" then return linkName end
+  end
+  if reagent.reagent and reagent.reagent.itemLink then
+    local linkName = GetItemInfo(reagent.reagent.itemLink)
+    if linkName and linkName ~= "" then return linkName end
+  end
+  if reagent.item and reagent.item.itemLink then
+    local linkName = GetItemInfo(reagent.item.itemLink)
+    if linkName and linkName ~= "" then return linkName end
+  end
+  if itemID then
+    local fallback = addon.personal.GetItemNameSafe(itemID)
+    if fallback and fallback ~= "" then return fallback end
+  end
+  return nil
+end
+
+local function formatReagentEntry(reagent)
+  local itemID = extractItemID(reagent)
+  local qty = extractQuantity(reagent)
+  if itemID then ensureItemData(itemID) end
+  local name = extractName(reagent, itemID)
+  if not name or name == "" then
+    if itemID then
+      name = string.format("Item %d", itemID)
+    else
+      name = "Unknown"
+    end
+  end
+  if qty and qty > 0 then
+    return string.format("%dx %s", qty, name)
+  end
+  return name
+end
+
+local function formatReagentList(list)
+  if type(list) ~= "table" then return nil end
+  local entries = {}
+  local usedIndexed = false
+  for _, reagent in ipairs(list) do
+    usedIndexed = true
+    local text = formatReagentEntry(reagent)
+    if text and text ~= "" then
+      table.insert(entries, text)
+    end
+  end
+  if not usedIndexed then
+    for _, reagent in pairs(list) do
+      local text = formatReagentEntry(reagent)
+      if text and text ~= "" then
+        table.insert(entries, text)
+      end
+    end
+  end
+  if #entries == 0 then return nil end
+  return table.concat(entries, ", ")
+end
+
+local function collectOptionalReagents(order)
+  local out = {}
+  local function push(list)
+    if type(list) ~= "table" then return end
+    local usedIndexed = false
+    for _, entry in ipairs(list) do
+      usedIndexed = true
+      table.insert(out, entry)
+    end
+    if not usedIndexed then
+      for _, entry in pairs(list) do
+        table.insert(out, entry)
+      end
+    end
+  end
+  if not order then return out end
+  push(order.optionalReagents)
+  push(order.finishingReagents)
+  push(order.modifiers)
+  push(order.salvagedReagents)
+  return out
+end
+
+local function resolveOrderItemName(order)
+  if not order then return nil end
+  local name = order.itemName or order.craftingReagentName
+  if name and name ~= "" then return name end
+  if order.itemID then
+    ensureItemData(order.itemID)
+    local byID = addon.personal.GetItemNameSafe(order.itemID)
+    if byID and byID ~= "" then return byID end
+  end
+  if order.spellID then
+    local ok, recipeInfo = pcall(C_TradeSkillUI.GetRecipeInfo, order.spellID)
+    if ok and recipeInfo and recipeInfo.name and recipeInfo.name ~= "" then
+      return recipeInfo.name
+    end
+  end
+  return nil
+end
+
+local function chatPrint(msg)
+  if not msg or msg == "" then return end
+  if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+    DEFAULT_CHAT_FRAME:AddMessage(msg)
+  else
+    print(msg)
+  end
+end
+
+function addon.personal.MaybeLogPersonalOrder(order)
+  if not order then return end
+  local key = getOrderKey(order)
+  if key and addon._porcLoggedPersonalOrders[key] then return end
+
+  local sender = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+  local itemName = resolveOrderItemName(order) or "Unknown Item"
+
+  local reagentsText = formatReagentList(order.reagents) or formatReagentList(order.requiredReagents)
+  local optionalList = collectOptionalReagents(order)
+  local optionalText = formatReagentList(optionalList)
+
+  chatPrint(string.format("%s: %s", itemName, sender))
+  if reagentsText then
+    chatPrint(string.format("Reagents: %s", reagentsText))
+  else
+    chatPrint("Reagents: -")
+  end
+  if optionalText and optionalText ~= "" then
+    chatPrint(string.format("Optional Reagents: %s", optionalText))
+  else
+    chatPrint("Optional Reagents: -")
+  end
+
+  if key then
+    addon._porcLoggedPersonalOrders[key] = true
+  end
 end
 
 -- Bütün olası listelerden (meta.provided, order.reagents, optional/finishing/modifiers/salvaged)

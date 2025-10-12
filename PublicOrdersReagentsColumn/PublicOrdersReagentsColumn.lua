@@ -137,6 +137,7 @@ local PORC_GetCommissionCopper            = addon.personal.GetCommissionCopper
 local PORC_AllRequiredPresent_HQ          = addon.personal.AllRequiredPresent_HQ
 local PORC_IsOnlyAcuityMissing_HQ         = addon.personal.IsOnlyAcuityMissing_HQ
 local PORC_ShouldGreenHighlight           = addon.personal.ShouldGreenHighlight
+local PORC_MaybeLogPersonalOrder          = addon.personal.MaybeLogPersonalOrder
 
 -- === Render ===
 local function showGeneric(self, orders, browseType, offset, isSorted)
@@ -265,6 +266,7 @@ local function showGeneric(self, orders, browseType, offset, isSorted)
         local order    = commCell and commCell.rowData and commCell.rowData.option
         if order then
           PORC_RecordOrderMeta(order) -- decline sırasında kullanmak için meta önbelleğe al
+          PORC_MaybeLogPersonalOrder(order)
           local senderName = PORC_GetSenderNameFromOrder(order)
           local faction    = PORC_GetFactionSmart(order)
           if not commCell._porcSenderFS then
