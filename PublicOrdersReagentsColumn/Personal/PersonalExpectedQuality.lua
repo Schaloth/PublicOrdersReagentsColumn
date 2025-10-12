@@ -420,13 +420,6 @@ local function ThrStr(thr)
 end
 
 local function EmitLog(sender, rank, path, op, maxQ, maxQsrc, thrAbs, argReagCnt, ordProvCnt, order, schematic, slotStats, errs, D_used, orderKeys, itemsPretty, optExtra)
-    local function ThrStr(thr)
-        if type(thr) ~= "table" or #thr == 0 then return "nil" end
-        local parts = {}
-        for i = 1, math.min(#thr, 5) do parts[#parts+1] = tostring(math.floor(thr[i])) end
-        if #thr > 5 then parts[#parts+1] = "..." end
-        return table.concat(parts, "/")
-    end
     local b = N(op and op.baseSkill)
     local bonus = N(op and op.bonusSkill)
     local S = b + bonus
@@ -566,10 +559,11 @@ function addon.personal.LogExpectedQualityForOrder(order)
         local schematicUsed = C_TradeSkillUI.GetRecipeSchematic(recipeID, isRecraft)
             or C_TradeSkillUI.GetRecipeSchematic(recipeID, not isRecraft)
             or C_TradeSkillUI.GetRecipeSchematic(recipeID, false)
+        local orderKeysFinal, ordProvCntFinal = orderKeys, ordProvCnt
         EmitLog(
             GetSender(order, meta), rank, pathBest, opBest, maxQBest, srcBest, thrBest,
-            argReagBest or 0, select(2, SummarizeOrderFields(order, meta)), order, schematicUsed, slotStatsBest,
-            errs, DusedBest, select(1, SummarizeOrderFields(order, meta)), itemsPretty, optExtraBest
+            argReagBest or 0, ordProvCntFinal, order, schematicUsed, slotStatsBest,
+            errs, DusedBest, orderKeysFinal, itemsPretty, optExtraBest
         )
     else
         print(string.format("%s - Rank ? | path=none | reason=no opInfo | recipeID=%s",
