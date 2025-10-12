@@ -112,11 +112,28 @@ local function SummarizeOrderFields(order, meta)
     return table.concat(keys,","), ordProv
 end
 
+local function ChoiceItemID(choice)
+    if type(choice) ~= "table" then return nil end
+    if choice.itemID then return choice.itemID end
+    if type(choice.reagent) == "table" then
+        local r = choice.reagent
+        if r.itemID then return r.itemID end
+        if type(r.item) == "table" and r.item.itemID then return r.item.itemID end
+    end
+    if type(choice.item) == "table" then
+        if choice.item.itemID then return choice.item.itemID end
+        if type(choice.item.item) == "table" and choice.item.item.itemID then
+            return choice.item.item.itemID
+        end
+    end
+    return nil
+end
+
 -- Rank belirleme: slot.reagents içindeki seçimlerden kalite/indise göre
 local function GetRankForChoice(slot, itemID)
     if not slot or not itemID or type(slot.reagents)~="table" then return nil end
     for idx,choice in ipairs(slot.reagents) do
-        if choice.itemID == itemID then
+        if ChoiceItemID(choice) == itemID then
             local rq = choice.reagentQuality or choice.quality
             if rq and rq>=1 and rq<=3 then return rq end
             if #slot.reagents==3 then return idx end -- tipik kalite slotu
@@ -184,8 +201,12 @@ local function BuildReagents(order, meta, slotStatsOut)
     local function GetRankFromSlot(slot, itemID)
         if not slot or not itemID or type(slot.reagents) ~= "table" then return nil end
         for _, choice in ipairs(slot.reagents) do
-            if choice.itemID == itemID then
+            if ChoiceItemID(choice) == itemID then
                 local rq = choice.reagentQuality or choice.quality
+                if not rq then
+                    local r = choice.reagent
+                    if type(r) == "table" then rq = r.reagentQuality or r.quality end
+                end
                 if rq and rq >= 1 and rq <= 3 then return rq end
                 return nil
             end
@@ -319,14 +340,18 @@ local function BuildReagents(order, meta, slotStatsOut)
 
                     -- allowed set
                     local allowed = {}
-                    for _, choice in ipairs(slot.reagents) do if choice.itemID then allowed[choice.itemID] = true end end
+                    for _, choice in ipairs(slot.reagents) do
+                        local cid = ChoiceItemID(choice)
+                        if cid then allowed[cid] = true end
+                    end
 
                     -- (isteğe bağlı debug)
                     if DBG then
                         local dbgAllowed = {}
                         for _, choice in ipairs(slot.reagents) do
-                            local rr = GetRankFromSlot(slot, choice.itemID)
-                            table.insert(dbgAllowed, MakeLabel(choice.itemID, rr))
+                            local cid = ChoiceItemID(choice)
+                            local rr = GetRankFromSlot(slot, cid)
+                            table.insert(dbgAllowed, MakeLabel(cid, rr))
                         end
                         dprint(string.format("slot[%s] cat=%s qReq=%d allowed={%s}",
                             tostring(slot.dataSlotIndex or "?"), cat, qreq, table.concat(dbgAllowed, "; ")))
