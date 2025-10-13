@@ -1,3 +1,13 @@
+--[[
+Changes:
+* Personal order logs now separate required and optional reagents, display reagent quality, and fall back to cached data for recrafts.
+* Added caching of normalized reagent metadata for reuse when orders omit unchanged reagents.
+* Improved reagent name lookups by requesting missing item data to reduce raw itemID outputs.
+
+Tests:
+* Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
+* Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
 -- This module owns: sender/faction detection, whisper-based faction resolution,
@@ -136,24 +146,14 @@ function addon.personal.CopyProvidedReagents(reagents)
   return out
 end
 
-function addon.personal.RecordOrderMeta(order)
-  if not order or not order.orderID then return end
-  addon._porcOrderMetaByID[order.orderID] = {
-    sender    = addon.personal.GetSenderNameFromOrder(order),
-    faction   = addon.personal.GetFactionSmart(order),
-    guid      = addon.personal.GetOrderCustomerGUID(order),
-    orderType = order.orderType,
-    spellID   = order.spellID,
-    isRecraft = order.isRecraft,
-    provided  = addon.personal.CopyProvidedReagents(order.reagents),
-  }
-end
-
 function addon.personal.GetItemNameSafe(itemID)
   local name
   if C_Item and C_Item.GetItemNameByID then
     local ok, n = pcall(C_Item.GetItemNameByID, itemID)
     if ok then name = n end
+  end
+  if (not name or name == "") and itemID and C_Item and C_Item.RequestLoadItemDataByID then
+    pcall(C_Item.RequestLoadItemDataByID, itemID)
   end
   if name and name ~= "" then return name end
   return nil
@@ -161,7 +161,104 @@ end
 
 addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
 
-local function extractReagentIdentity(reagent)
+local OPTIONAL_SLOT_TYPE_IDS = {}
+local OPTIONAL_SLOT_TYPE_NAMES = {}
+
+local function registerOptionalType(value, name)
+  if value ~= nil then OPTIONAL_SLOT_TYPE_IDS[value] = true end
+  if name and name ~= "" then OPTIONAL_SLOT_TYPE_NAMES[string.lower(name)] = true end
+end
+
+registerOptionalType(Enum and Enum.CraftingReagentType and Enum.CraftingReagentType.Optional, "Optional")
+registerOptionalType(Enum and Enum.CraftingReagentType and Enum.CraftingReagentType.Finishing, "Finishing")
+registerOptionalType(Enum and Enum.CraftingReagentType and Enum.CraftingReagentType.Salvage, "Salvage")
+registerOptionalType(Enum and Enum.TradeskillSlotDataType and Enum.TradeskillSlotDataType.OptionalReagent, "OptionalReagent")
+registerOptionalType(Enum and Enum.TradeskillSlotDataType and Enum.TradeskillSlotDataType.FinishingReagent, "FinishingReagent")
+registerOptionalType(Enum and Enum.TradeskillSlotDataType and Enum.TradeskillSlotDataType.Catalyst, "Catalyst")
+
+local function isOptionalType(value)
+  if value == nil then return false end
+  if OPTIONAL_SLOT_TYPE_IDS[value] then return true end
+  if type(value) == "string" then
+    local lowered = string.lower(value)
+    if OPTIONAL_SLOT_TYPE_NAMES[lowered] then return true end
+  end
+  return false
+end
+
+local function buildRecipeSlotLookup(order)
+  local lookup = {}
+  if not order or not order.spellID then return lookup end
+  if not C_TradeSkillUI or not C_TradeSkillUI.GetRecipeSchematic then return lookup end
+  local ok, schematic = pcall(C_TradeSkillUI.GetRecipeSchematic, order.spellID, order.isRecraft)
+  if not ok then return lookup end
+  local slots = (schematic and schematic.reagentSlotSchematics) or {}
+  for _, slot in ipairs(slots) do
+    local idx = slot.slotIndex
+                or slot.dataSlotIndex
+                or slot.reagentSlotIndex
+                or (slot.reagentSlot and (slot.reagentSlot.slotIndex or slot.reagentSlot.dataSlotIndex))
+                or slot.slotID
+                or slot.slot
+    if idx then
+      lookup[idx] = {
+        required     = slot.required,
+        reagentType  = slot.reagentType,
+        slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
+        dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
+      }
+    end
+  end
+  return lookup
+end
+
+local function getSlotIndexFromReagent(reagent)
+  if type(reagent) ~= "table" then return nil end
+  return reagent.slotIndex
+      or reagent.reagentSlotIndex
+      or reagent.reagentSlotID
+      or reagent.dataSlotIndex
+      or (reagent.reagent and (reagent.reagent.slotIndex or reagent.reagent.dataSlotIndex))
+      or (reagent.reagentSlot and (reagent.reagentSlot.slotIndex or reagent.reagentSlot.dataSlotIndex))
+      or reagent.slot
+      or reagent.slotID
+      or reagent.index
+end
+
+local function getQualityFromReagent(reagent)
+  local quality = reagent.quality
+                  or reagent.itemQuality
+                  or reagent.rank
+                  or reagent.tier
+                  or (reagent.item and (reagent.item.quality or reagent.item.itemQuality))
+                  or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality))
+  if type(quality) ~= "number" then quality = tonumber(quality) end
+  if quality and quality <= 0 then quality = nil end
+  return quality
+end
+
+local function determineOptional(slotData, reagent, override)
+  if override ~= nil then return override end
+  if slotData then
+    if slotData.required == false then
+      return true
+    elseif slotData.required == true then
+      return false
+    end
+    if isOptionalType(slotData.reagentType) or isOptionalType(slotData.slotType) or isOptionalType(slotData.dataSlotType) then
+      return true
+    end
+  end
+  if type(reagent) == "table" then
+    if reagent.isOptional ~= nil then return reagent.isOptional end
+    if isOptionalType(reagent.reagentType) or isOptionalType(reagent.slotType) or isOptionalType(reagent.dataSlotType) then
+      return true
+    end
+  end
+  return false
+end
+
+local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
   if type(reagent) ~= "table" then return nil end
 
   local itemID = reagent.itemID
@@ -186,69 +283,177 @@ local function extractReagentIdentity(reagent)
     name = addon.personal.GetItemNameSafe(itemID)
   end
 
-  return itemID, name, quantity
+  local slotIndex = getSlotIndexFromReagent(reagent)
+  local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
+  local quality = getQualityFromReagent(reagent)
+  local isOptional = determineOptional(slotData, reagent, optionalOverride)
+
+  if not itemID and (not name or name == "") then
+    return nil
+  end
+
+  return {
+    itemID     = itemID,
+    name       = name,
+    quantity   = quantity,
+    quality    = quality,
+    slotIndex  = slotIndex,
+    isOptional = isOptional,
+  }
 end
 
-local function buildReagentStringList(list)
+local function buildReagentDisplayStrings(entries)
   local aggregate, order = {}, {}
-  if type(list) ~= "table" then return order end
+  if type(entries) ~= "table" then return order end
 
-  for _, reagent in ipairs(list) do
-    local itemID, name, quantity = extractReagentIdentity(reagent)
-    if itemID or (name and name ~= "") then
-      local key = itemID or name or tostring(reagent)
-      if not aggregate[key] then
-        aggregate[key] = { qty = 0, hasQuantity = false, name = name }
-        table.insert(order, key)
-      end
-      local entry = aggregate[key]
-      if name and name ~= "" and not entry.name then
-        entry.name = name
-      end
-      if quantity and quantity > 0 then
-        entry.qty = entry.qty + quantity
-        entry.hasQuantity = true
-      end
+  for _, entry in ipairs(entries) do
+    local keyItem = entry.itemID or entry.name or entry.slotIndex or tostring(entry)
+    local qualKey = entry.quality or "-"
+    local key = tostring(keyItem) .. "::" .. tostring(qualKey)
+    if not aggregate[key] then
+      aggregate[key] = {
+        qty = 0,
+        hasQuantity = false,
+        name = entry.name,
+        itemID = entry.itemID,
+        quality = entry.quality,
+      }
+      table.insert(order, key)
+    end
+    local agg = aggregate[key]
+    if entry.name and entry.name ~= "" and (not agg.name or agg.name == "") then
+      agg.name = entry.name
+    end
+    if entry.itemID and not agg.itemID then
+      agg.itemID = entry.itemID
+    end
+    if entry.quality and not agg.quality then
+      agg.quality = entry.quality
+    end
+    local qty = tonumber(entry.quantity)
+    if qty and qty > 0 then
+      agg.qty = agg.qty + qty
+      agg.hasQuantity = true
     end
   end
 
   local strings = {}
   for _, key in ipairs(order) do
-    local entry = aggregate[key]
-    local displayName = entry.name
-    if (not displayName or displayName == "") and type(key) == "number" then
-      displayName = addon.personal.GetItemNameSafe(key)
+    local data = aggregate[key]
+    local displayName = data.name
+    if (not displayName or displayName == "") and data.itemID then
+      displayName = addon.personal.GetItemNameSafe(data.itemID)
     end
     if not displayName or displayName == "" then
-      displayName = tostring(key)
+      if data.itemID then
+        displayName = string.format("item:%s", tostring(data.itemID))
+      else
+        displayName = tostring(key)
+      end
     end
-
-    if entry.hasQuantity and entry.qty > 0 then
-      table.insert(strings, string.format("%dx %s", entry.qty, displayName))
+    local qualitySuffix = ""
+    if data.quality and data.quality > 0 then
+      qualitySuffix = string.format(" (Q%d)", data.quality)
+    end
+    if data.hasQuantity and data.qty > 0 then
+      table.insert(strings, string.format("%dx %s%s", data.qty, displayName, qualitySuffix))
     else
-      table.insert(strings, displayName)
+      table.insert(strings, string.format("%s%s", displayName, qualitySuffix))
     end
   end
 
   return strings
 end
 
-local function collectOptionalReagents(order)
-  local optional = {}
-  local function append(list)
-    local parts = buildReagentStringList(list)
-    for _, text in ipairs(parts) do
-      table.insert(optional, text)
+local function copyReagentEntryList(list)
+  local out = {}
+  if type(list) ~= "table" then return out end
+  for _, entry in ipairs(list) do
+    if type(entry) == "table" then
+      local copy = {}
+      for k, v in pairs(entry) do copy[k] = v end
+      table.insert(out, copy)
+    end
+  end
+  return out
+end
+
+local function collectReagentEntries(order)
+  local required, optional = {}, {}
+  if not order then return required, optional end
+
+  local slotLookup = buildRecipeSlotLookup(order)
+  local seenBySlot = {}
+
+  local function markSeen(slotIndex, entry)
+    if not slotIndex then return end
+    local key = tostring(slotIndex)
+    seenBySlot[key] = seenBySlot[key] or {}
+    local dedupe = entry.itemID or entry.name or key
+    seenBySlot[key][dedupe] = true
+  end
+
+  local function alreadySeen(slotIndex, entry)
+    if not slotIndex then return false end
+    local key = tostring(slotIndex)
+    local bucket = seenBySlot[key]
+    if not bucket then return false end
+    local dedupe = entry.itemID or entry.name or key
+    return bucket[dedupe] == true
+  end
+
+  local function addList(list, optionalOverride)
+    if type(list) ~= "table" then return end
+    for _, reagent in ipairs(list) do
+      local entry = extractReagentIdentity(reagent, slotLookup, optionalOverride)
+      if entry and not alreadySeen(entry.slotIndex, entry) then
+        if entry.isOptional then
+          table.insert(optional, entry)
+        else
+          table.insert(required, entry)
+        end
+        markSeen(entry.slotIndex, entry)
+      end
     end
   end
 
-  if not order then return optional end
-  append(order.optionalReagents)
-  append(order.finishingReagents)
-  append(order.modifiers)
-  append(order.salvagedReagents)
+  addList(order.reagents, nil)
+  addList(order.requiredReagents, false)
+  addList(order.optionalReagents, true)
+  addList(order.finishingReagents, true)
+  addList(order.modifiers, true)
+  addList(order.salvagedReagents, true)
 
-  return optional
+  return required, optional
+end
+
+function addon.personal.RecordOrderMeta(order)
+  if not order or not order.orderID then return end
+  local required, optional = collectReagentEntries(order)
+  local previous = addon._porcOrderMetaByID[order.orderID]
+  local provided = addon.personal.CopyProvidedReagents(order.reagents)
+  if (not provided or #provided == 0) and previous and type(previous.provided) == "table" then
+    provided = addon.personal.CopyProvidedReagents(previous.provided)
+  end
+  local storedRequired = copyReagentEntryList(required)
+  if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
+    storedRequired = copyReagentEntryList(previous.logRequired)
+  end
+  local storedOptional = copyReagentEntryList(optional)
+  if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
+    storedOptional = copyReagentEntryList(previous.logOptional)
+  end
+  addon._porcOrderMetaByID[order.orderID] = {
+    sender      = addon.personal.GetSenderNameFromOrder(order),
+    faction     = addon.personal.GetFactionSmart(order),
+    guid        = addon.personal.GetOrderCustomerGUID(order),
+    orderType   = order.orderType,
+    spellID     = order.spellID,
+    isRecraft   = order.isRecraft,
+    provided    = provided,
+    logRequired = storedRequired,
+    logOptional = storedOptional,
+  }
 end
 
 local function getOrderItemName(order)
@@ -291,14 +496,27 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   local lines = {}
   table.insert(lines, string.format("%s: %s", itemName, senderName))
 
-  local providedStrings = buildReagentStringList(order.reagents)
+  local requiredEntries, optionalEntries = collectReagentEntries(order)
+  if order.orderID and addon._porcOrderMetaByID then
+    local meta = addon._porcOrderMetaByID[order.orderID]
+    if meta then
+      if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
+        requiredEntries = copyReagentEntryList(meta.logRequired)
+      end
+      if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
+        optionalEntries = copyReagentEntryList(meta.logOptional)
+      end
+    end
+  end
+
+  local providedStrings = buildReagentDisplayStrings(requiredEntries)
   if #providedStrings > 0 then
     table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
   else
     table.insert(lines, "Reagents: (none provided)")
   end
 
-  local optionalStrings = collectOptionalReagents(order)
+  local optionalStrings = buildReagentDisplayStrings(optionalEntries)
   if #optionalStrings > 0 then
     table.insert(lines, "Optional Reagents: " .. table.concat(optionalStrings, ", "))
   end
