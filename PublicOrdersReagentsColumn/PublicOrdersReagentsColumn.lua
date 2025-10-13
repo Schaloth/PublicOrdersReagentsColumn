@@ -1,3 +1,10 @@
+--[[
+Changes:
+* Updated decline whisper hook to use the new resilient order meta cache for recraft-aware reagent logging.
+
+Tests:
+* Manual: Decline a personal order and ensure the whisper hook still reports missing reagents using the cached data.
+]]
 -- PublicOrdersReagentsColumn.lua — v474.4.0 (Personal extended highlights)
 --
 -- New personal tab highlights:
@@ -557,7 +564,7 @@ EventUtil.ContinueOnAddOnLoaded("Blizzard_Professions", function()
   -- DECLINE WHISPER HOOK
   if C_CraftingOrders and C_CraftingOrders.RejectOrder then
     hooksecurefunc(C_CraftingOrders, "RejectOrder", function(orderID, crafterNote, profession)
-      local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[orderID]
+      local meta = addon.personal and addon.personal.FetchOrderMeta and addon.personal.FetchOrderMeta(orderID) or nil
       if not meta then return end
 
       local faction = meta.faction or (meta.guid and addon._porcFactionByGUID[meta.guid])

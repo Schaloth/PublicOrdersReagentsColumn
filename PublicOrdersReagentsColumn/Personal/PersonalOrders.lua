@@ -1,12 +1,13 @@
 --[[
 Changes:
-* Personal order logs now separate required and optional reagents, display reagent quality, and fall back to cached data for recrafts.
-* Added caching of normalized reagent metadata for reuse when orders omit unchanged reagents.
-* Improved reagent name lookups by requesting missing item data to reduce raw itemID outputs.
+* Added resilient order-meta caching so recraft logs reuse unchanged reagents and show complete reagent lists.
+* Improved reagent display strings with reliable quality detection and deferred logging until item names load.
+* Requested missing item data and retried logging once the client provides reagent names to avoid raw itemID output.
 
 Tests:
-* Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
-* Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Submit a first-craft personal order with optional reagents and verify required/optional sections display item names with quality.
+* Manual: Submit a recraft personal order that keeps the same optional reagents and confirm the chat log still lists those reagents.
+* Manual: Trigger a personal order immediately after logging in and ensure the log waits until reagent names are available instead of showing item IDs.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -15,6 +16,11 @@ Tests:
 
 local addonName, addon = ...
 addon.personal = addon.personal or {}
+
+addon._porcOrderMetaByID   = addon._porcOrderMetaByID   or {}
+addon._porcOrderMetaAlias = addon._porcOrderMetaAlias or {}
+addon._porcPendingPersonalLogOrders = addon._porcPendingPersonalLogOrders or {}
+addon._porcPendingPersonalLogItems  = addon._porcPendingPersonalLogItems  or {}
 
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
@@ -155,11 +161,200 @@ function addon.personal.GetItemNameSafe(itemID)
   if (not name or name == "") and itemID and C_Item and C_Item.RequestLoadItemDataByID then
     pcall(C_Item.RequestLoadItemDataByID, itemID)
   end
+  if (not name or name == "") and C_Item and C_Item.GetItemInfo then
+    local ok, n = pcall(C_Item.GetItemInfo, itemID)
+    if ok then name = n end
+  end
+  if (not name or name == "") and GetItemInfo then
+    local ok, n = pcall(GetItemInfo, itemID)
+    if ok then name = n end
+  end
+  if (not name or name == "") and C_Item and C_Item.GetItemInfoInstant then
+    local ok, n = pcall(C_Item.GetItemInfoInstant, itemID)
+    if ok then name = n end
+  end
   if name and name ~= "" then return name end
   return nil
 end
 
 addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
+
+local function deepCopyTable(src, memo)
+  if type(src) ~= "table" then return src end
+  memo = memo or {}
+  if memo[src] then return memo[src] end
+  local copy = {}
+  memo[src] = copy
+  for k, v in pairs(src) do
+    copy[deepCopyTable(k, memo)] = deepCopyTable(v, memo)
+  end
+  return copy
+end
+
+local function ensureItemLoadWatcher()
+  if addon._porcPersonalItemWatcher then return end
+  local frame = CreateFrame("Frame")
+  frame:RegisterEvent("ITEM_DATA_LOAD_RESULT")
+  frame:SetScript("OnEvent", function(_, _, itemID, success)
+    if success then
+      addon.personal.OnItemDataLoaded(itemID)
+    end
+  end)
+  addon._porcPersonalItemWatcher = frame
+end
+
+local function addAlias(bucket, value)
+  if value == nil then return end
+  if value == "" then return end
+  bucket[#bucket + 1] = value
+end
+
+local function buildOrderAliasKeys(order)
+  local aliases = {}
+  if type(order) ~= "table" then return aliases end
+  addAlias(aliases, order.orderID)
+  addAlias(aliases, order.orderId)
+  addAlias(aliases, order.id)
+  addAlias(aliases, order.originalOrderID)
+  addAlias(aliases, order.previousOrderID)
+  addAlias(aliases, order.recraftOrderID)
+  addAlias(aliases, order.parentOrderID)
+  addAlias(aliases, order.craftingOrderID)
+  if order.recraftItemGUID then
+    addAlias(aliases, "recraft:" .. tostring(order.recraftItemGUID))
+  end
+  if order.targetItemGUID then
+    addAlias(aliases, "target:" .. tostring(order.targetItemGUID))
+  end
+  local customer = addon.personal.GetOrderCustomerGUID(order) or order.customerGUID or order.playerGuid
+  if customer then
+    if order.recraftItemGUID then
+      addAlias(aliases, string.format("cust:%s:recraft:%s", customer, order.recraftItemGUID))
+    end
+    if order.professionItemID then
+      addAlias(aliases, string.format("cust:%s:prof:%s", customer, order.professionItemID))
+    end
+    if order.outputItemID then
+      addAlias(aliases, string.format("cust:%s:item:%s", customer, order.outputItemID))
+    end
+    if order.spellID then
+      addAlias(aliases, string.format("cust:%s:spell:%s", customer, order.spellID))
+    end
+  end
+  if order.professionItemID and order.spellID then
+    addAlias(aliases, string.format("spell:%s:prof:%s", order.spellID, order.professionItemID))
+  end
+  if order.spellID and order.outputItemID then
+    addAlias(aliases, string.format("spell:%s:item:%s", order.spellID, order.outputItemID))
+  end
+  return aliases
+end
+
+function addon.personal.GetOrderMetaKey(order)
+  if type(order) ~= "table" then
+    if order ~= nil then return order end
+    return nil
+  end
+  local aliases = buildOrderAliasKeys(order)
+  for _, alias in ipairs(aliases) do
+    if alias ~= nil then return alias end
+  end
+  local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+  local spellKey = order.spellID or order.recipeID or order.skillLineAbilityID or order.outputItemID or order.itemID or 0
+  local timeKey = order.creationTime or order.expirationTime or order.expiration or order.timeRemaining or 0
+  return string.format("anon:%s:%s:%s", tostring(senderName), tostring(spellKey), tostring(timeKey))
+end
+
+local function registerMetaAlias(alias, meta)
+  if not alias or alias == "" or not meta then return end
+  addon._porcOrderMetaByID[alias] = meta
+  addon._porcOrderMetaAlias[alias] = true
+end
+
+function addon.personal.StoreOrderMeta(order, meta)
+  if not order or not meta then return end
+  local key = addon.personal.GetOrderMetaKey(order)
+  if key then
+    addon._porcOrderMetaByID[key] = meta
+  end
+  for _, alias in ipairs(buildOrderAliasKeys(order)) do
+    registerMetaAlias(alias, meta)
+  end
+  if type(meta) == "table" then
+    meta.metaKey = key
+    meta.aliasKeys = buildOrderAliasKeys(order)
+  end
+end
+
+function addon.personal.FetchOrderMeta(order)
+  if not order then return nil end
+  if type(order) ~= "table" then
+    return addon._porcOrderMetaByID and addon._porcOrderMetaByID[order] or nil
+  end
+  local key = addon.personal.GetOrderMetaKey(order)
+  if key and addon._porcOrderMetaByID[key] then
+    return addon._porcOrderMetaByID[key]
+  end
+  for _, alias in ipairs(buildOrderAliasKeys(order)) do
+    local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[alias]
+    if meta then return meta end
+  end
+  return nil
+end
+
+function addon.personal.QueuePersonalLogRetry(order, missingItems)
+  if not order or not missingItems then return end
+  local cacheKey = addon.personal.GetOrderMetaKey(order)
+  if not cacheKey then return end
+  local entry = addon._porcPendingPersonalLogOrders[cacheKey]
+  if not entry then
+    entry = { order = deepCopyTable(order), items = {} }
+    addon._porcPendingPersonalLogOrders[cacheKey] = entry
+  else
+    entry.order = deepCopyTable(order)
+  end
+  for itemID in pairs(missingItems) do
+    if itemID then
+      entry.items[itemID] = true
+      addon._porcPendingPersonalLogItems[itemID] = addon._porcPendingPersonalLogItems[itemID] or {}
+      addon._porcPendingPersonalLogItems[itemID][cacheKey] = true
+      if C_Item and C_Item.RequestLoadItemDataByID then
+        pcall(C_Item.RequestLoadItemDataByID, itemID)
+      end
+      if Item and Item:CreateFromItemID then
+        local itemObj = Item:CreateFromItemID(itemID)
+        if itemObj and itemObj.ContinueOnItemLoad then
+          itemObj:ContinueOnItemLoad(function()
+            addon.personal.OnItemDataLoaded(itemID)
+          end)
+        end
+      end
+    end
+  end
+  ensureItemLoadWatcher()
+end
+
+function addon.personal.OnItemDataLoaded(itemID)
+  if not itemID then return end
+  local pending = addon._porcPendingPersonalLogItems[itemID]
+  if not pending then return end
+  addon._porcPendingPersonalLogItems[itemID] = nil
+  for cacheKey in pairs(pending) do
+    local entry = addon._porcPendingPersonalLogOrders[cacheKey]
+    if entry then
+      entry.items[itemID] = nil
+      local stillWaiting = false
+      for _ in pairs(entry.items) do
+        stillWaiting = true
+        break
+      end
+      if not stillWaiting then
+        addon._porcPendingPersonalLogOrders[cacheKey] = nil
+        addon.personal.MaybeLogPersonalOrder(entry.order)
+      end
+    end
+  end
+end
 
 local OPTIONAL_SLOT_TYPE_IDS = {}
 local OPTIONAL_SLOT_TYPE_NAMES = {}
@@ -201,11 +396,30 @@ local function buildRecipeSlotLookup(order)
                 or slot.slotID
                 or slot.slot
     if idx then
+      local qualityByItemID = {}
+      if slot.reagents then
+        for _, choice in ipairs(slot.reagents) do
+          local cid = (choice and choice.itemID)
+                      or (choice and choice.item and choice.item.itemID)
+                      or (choice and choice.reagent and choice.reagent.itemID)
+                      or choice.reagentID
+                      or choice.id
+          local cq = (choice and choice.quality)
+                    or (choice and choice.itemQuality)
+                    or (choice and choice.rank)
+                    or (choice and choice.tier)
+          if type(cq) ~= "number" then cq = tonumber(cq) end
+          if cid then
+            qualityByItemID[cid] = cq
+          end
+        end
+      end
       lookup[idx] = {
         required     = slot.required,
         reagentType  = slot.reagentType,
         slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
         dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
+        qualityByItemID = next(qualityByItemID) and qualityByItemID or nil,
       }
     end
   end
@@ -286,6 +500,9 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
   local slotIndex = getSlotIndexFromReagent(reagent)
   local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
   local quality = getQualityFromReagent(reagent)
+  if (not quality or quality <= 0) and slotData and slotData.qualityByItemID and itemID then
+    quality = slotData.qualityByItemID[itemID] or quality
+  end
   local isOptional = determineOptional(slotData, reagent, optionalOverride)
 
   if not itemID and (not name or name == "") then
@@ -338,6 +555,7 @@ local function buildReagentDisplayStrings(entries)
   end
 
   local strings = {}
+  local missingNames = {}
   for _, key in ipairs(order) do
     local data = aggregate[key]
     local displayName = data.name
@@ -347,6 +565,7 @@ local function buildReagentDisplayStrings(entries)
     if not displayName or displayName == "" then
       if data.itemID then
         displayName = string.format("item:%s", tostring(data.itemID))
+        missingNames[data.itemID] = true
       else
         displayName = tostring(key)
       end
@@ -362,7 +581,7 @@ local function buildReagentDisplayStrings(entries)
     end
   end
 
-  return strings
+  return strings, missingNames
 end
 
 local function copyReagentEntryList(list)
@@ -428,9 +647,9 @@ local function collectReagentEntries(order)
 end
 
 function addon.personal.RecordOrderMeta(order)
-  if not order or not order.orderID then return end
+  if not order then return end
   local required, optional = collectReagentEntries(order)
-  local previous = addon._porcOrderMetaByID[order.orderID]
+  local previous = addon.personal.FetchOrderMeta(order)
   local provided = addon.personal.CopyProvidedReagents(order.reagents)
   if (not provided or #provided == 0) and previous and type(previous.provided) == "table" then
     provided = addon.personal.CopyProvidedReagents(previous.provided)
@@ -443,7 +662,7 @@ function addon.personal.RecordOrderMeta(order)
   if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
     storedOptional = copyReagentEntryList(previous.logOptional)
   end
-  addon._porcOrderMetaByID[order.orderID] = {
+  local meta = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
     faction     = addon.personal.GetFactionSmart(order),
     guid        = addon.personal.GetOrderCustomerGUID(order),
@@ -454,6 +673,7 @@ function addon.personal.RecordOrderMeta(order)
     logRequired = storedRequired,
     logOptional = storedOptional,
   }
+  addon.personal.StoreOrderMeta(order, meta)
 end
 
 local function getOrderItemName(order)
@@ -497,28 +717,34 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   table.insert(lines, string.format("%s: %s", itemName, senderName))
 
   local requiredEntries, optionalEntries = collectReagentEntries(order)
-  if order.orderID and addon._porcOrderMetaByID then
-    local meta = addon._porcOrderMetaByID[order.orderID]
-    if meta then
+  local meta = addon.personal.FetchOrderMeta(order)
+  if meta then
       if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
         requiredEntries = copyReagentEntryList(meta.logRequired)
       end
       if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
         optionalEntries = copyReagentEntryList(meta.logOptional)
       end
-    end
   end
 
-  local providedStrings = buildReagentDisplayStrings(requiredEntries)
+  local providedStrings, missingRequired = buildReagentDisplayStrings(requiredEntries)
   if #providedStrings > 0 then
     table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
   else
     table.insert(lines, "Reagents: (none provided)")
   end
 
-  local optionalStrings = buildReagentDisplayStrings(optionalEntries)
+  local optionalStrings, missingOptional = buildReagentDisplayStrings(optionalEntries)
   if #optionalStrings > 0 then
     table.insert(lines, "Optional Reagents: " .. table.concat(optionalStrings, ", "))
+  end
+
+  local missingItems = {}
+  for itemID in pairs(missingRequired) do missingItems[itemID] = true end
+  for itemID in pairs(missingOptional) do missingItems[itemID] = true end
+  if next(missingItems) then
+    addon.personal.QueuePersonalLogRetry(order, missingItems)
+    return nil
   end
 
   return lines
@@ -527,13 +753,7 @@ end
 function addon.personal.MaybeLogPersonalOrder(order)
   if not order then return end
 
-  local cacheKey = order.orderID or order.orderId or order.id
-  if not cacheKey then
-    local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
-    local spellKey = order.spellID or order.recipeID or order.skillLineAbilityID or order.outputItemID or order.itemID or 0
-    local timeKey = order.creationTime or order.expirationTime or order.expiration or order.timeRemaining or 0
-    cacheKey = string.format("anon:%s:%s:%s", tostring(senderName), tostring(spellKey), tostring(timeKey))
-  end
+  local cacheKey = addon.personal.GetOrderMetaKey(order)
 
   if cacheKey and addon._porcLoggedPersonalOrders[cacheKey] then return end
 
@@ -695,7 +915,8 @@ function addon.personal.OrderHasSpark(order)
   if not order then return false end
 
   -- Sağlananlardan oku (meta varsa onu baz al)
-  local obj   = (addon._porcOrderMetaByID and order and addon._porcOrderMetaByID[order.orderID]) or order
+  local metaObj = addon.personal.FetchOrderMeta(order)
+  local obj   = metaObj or order
   local byItem = addon.personal.BuildProvidedByItem(obj)
 
   -- 1) SAĞLANANLARDA Spark var mı? (bilinen ID'ler + isim fallback)
@@ -736,7 +957,8 @@ function addon.personal.OrderHasHeraldry(order)
   if not order then return false end
 
   -- Sağlananlardan oku (meta varsa onu baz al)
-  local obj   = (addon._porcOrderMetaByID and order and addon._porcOrderMetaByID[order.orderID]) or order
+  local metaObj = addon.personal.FetchOrderMeta(order)
+  local obj   = metaObj or order
   local byItem = addon.personal.BuildProvidedByItem(obj)
 
   -- 1) SAĞLANANLARDA Heraldry var mı? (ID-eşlemesi varsa kullan; yoksa isim fallback)
@@ -905,8 +1127,8 @@ end)
 
 -- HQ (en yüksek kalite) bazlı: tüm ZORUNLU reagentlar mevcut mu?
 function addon.personal.AllRequiredPresent_HQ(order)
-  if not order or not order.orderID then return false end
-  local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[order.orderID]
+  if not order then return false end
+  local meta = addon.personal.FetchOrderMeta(order)
   if not meta then return false end
   local missing = addon.personal.ComputePersonalMissingHQ(meta)
   return type(missing) == "table" and #missing == 0
@@ -914,9 +1136,9 @@ end
 
 -- HQ bazlı: yalnızca X adet Acuity eksik mi? (varsayılan 20)
 function addon.personal.IsOnlyAcuityMissing_HQ(order, acuityQty)
-  if not order or not order.orderID then return false end
+  if not order then return false end
   local desired = tonumber(acuityQty) or 20
-  local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[order.orderID]
+  local meta = addon.personal.FetchOrderMeta(order)
   if not meta then return false end
   local missing = addon.personal.ComputePersonalMissingHQ(meta)
   if not missing or #missing ~= 1 then return false end
