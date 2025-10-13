@@ -1,3 +1,21 @@
+--[[
+Changes (plan-only update):
+* Documented a detailed plan for fixing personal order reagent logging gaps (optional vs required split, recraft carryover, quality display, and itemID fallback).
+
+Plan to resolve reported reagent logging issues:
+1. Required vs optional separation — update BuildPersonalOrderLogLines to merge `order` with any cached meta (`addon._porcOrderMetaByID`) and feed the existing optional collector so "Reagents:" only lists required slots while "Optional Reagents:" captures missive/embellishment/crest/matrix entries.
+2. Recraft reagent completeness — when the live order omits unchanged reagents, layer in reagents from the latest cached meta snapshot and, if needed, query `C_TradeSkillUI.GetRecipeSchematic` to backfill optional slots so recraft logs still include prior optional reagents.
+3. Quality visibility — enrich each reagent entry with its quality rank by mapping itemIDs back to the schematic choices (or cached `_porcBestItemID` data) and appending e.g. "(Q3)" to the log strings.
+4. ItemID fallbacks — attempt an item-link lookup via `C_Item.GetItemInfoInstant`/`GetItemInfo` when names are missing so the chat log rarely shows bare IDs, keeping the numeric ID as a last resort.
+5. Data hygiene — ensure helper merges de-duplicate identical reagent lines and retain accurate quantities during the combine process.
+
+Tests to run after implementing the plan:
+* ✅ Place a first-craft order containing optional reagents and confirm chat shows them under "Optional Reagents" with quantities and quality ranks.
+* ✅ Recraft the same order without changing optional reagents and verify the log still lists the carried-over optional reagents.
+* ✅ Submit an order using quality-tiered materials (e.g., Marbled Stone) and check that each reagent line shows the expected quality suffix.
+* ✅ Craft with an item that previously logged by itemID only (e.g., 230287) and confirm the log resolves the localized name.
+]]
+
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
 -- This module owns: sender/faction detection, whisper-based faction resolution,
