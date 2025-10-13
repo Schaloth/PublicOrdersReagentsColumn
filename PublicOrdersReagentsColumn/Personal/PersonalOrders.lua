@@ -1,12 +1,13 @@
 --[[
 Changes:
-* Added alternate metadata caching so recraft orders reuse reagent details even when Blizzard omits unchanged optional reagents.
-* Tracked pending reagent item data to re-log personal orders once item names load, preventing raw itemID output.
-* Extended reagent quality detection to handle additional item fields so quality ranks appear in logs.
+* Preserve unchanged required/optional reagents on recraft logs by merging new order data with cached entries instead of replacing wholesale.
+* Merge cached provided reagents when Blizzard omits them so highlight logic still sees Spark/Heraldry deliveries.
+* Broaden reagent quality detection to account for additional Blizzard fields and prefer loaded item names in aggregates.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
 * Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Submit a recraft personal order that only changes one reagent and confirm other reagents (e.g., Spark/Heraldry) still print in the log.
 * Manual: Trigger a personal order while item data is still loading (e.g., relog then open orders) and verify the log eventually shows item names instead of itemIDs.
 ]]
 -- PersonalOrders.lua
@@ -384,17 +385,26 @@ local function getQualityFromReagent(reagent)
                   or reagent.itemQualityID
                   or reagent.itemQualityId
                   or reagent.rank
+                  or reagent.rankID
+                  or reagent.rankId
                   or reagent.tier
                   or reagent.qualityID
                   or reagent.qualityId
                   or reagent.qualityTier
                   or reagent.qualityLevel
+                  or reagent.qualityIndex
+                  or reagent.allocatedQuality
                   or reagent.craftingQuality
+                  or reagent.craftingQualityID
+                  or reagent.craftingQualityId
+                  or reagent.craftingQualityIndex
                   or reagent.bonusItemQuality
-                  or (reagent.item and (reagent.item.quality or reagent.item.itemQuality))
+                  or (reagent.item and (reagent.item.craftingQuality or reagent.item.quality or reagent.item.itemQuality))
                   or (reagent.item and (reagent.item.itemQualityID or reagent.item.itemQualityId))
-                  or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality))
+                  or (reagent.item and (reagent.item.itemQualityLevel or reagent.item.craftingQualityID or reagent.item.craftingQualityId))
+                  or (reagent.reagent and (reagent.reagent.craftingQuality or reagent.reagent.quality or reagent.reagent.itemQuality))
                   or (reagent.reagent and (reagent.reagent.itemQualityID or reagent.reagent.itemQualityId))
+                  or (reagent.reagent and (reagent.reagent.itemQualityLevel or reagent.reagent.craftingQualityID or reagent.reagent.craftingQualityId))
   if type(quality) ~= "number" then quality = tonumber(quality) end
   if quality and quality <= 0 then quality = nil end
   return quality
@@ -490,7 +500,7 @@ local function buildReagentDisplayStrings(entries, missingNames)
     if entry.itemID and not agg.itemID then
       agg.itemID = entry.itemID
     end
-    if entry.quality and not agg.quality then
+    if entry.quality and ((not agg.quality) or entry.quality > agg.quality) then
       agg.quality = entry.quality
     end
     local qty = tonumber(entry.quantity)
@@ -536,17 +546,91 @@ local function buildReagentDisplayStrings(entries, missingNames)
   return strings
 end
 
-local function copyReagentEntryList(list)
-  local out = {}
-  if type(list) ~= "table" then return out end
-  for _, entry in ipairs(list) do
-    if type(entry) == "table" then
-      local copy = {}
-      for k, v in pairs(entry) do copy[k] = v end
-      table.insert(out, copy)
+local function copySingleReagentEntry(entry)
+  if type(entry) ~= "table" then return nil end
+  local copy = {}
+  for k, v in pairs(entry) do copy[k] = v end
+  return copy
+end
+
+local function mergeReagentEntryLists(current, previous)
+  local merged = {}
+  local indexMeta = {}
+  local slotToIndex = {}
+  local itemKeyToIndex = {}
+
+  local function buildItemKey(entry)
+    if type(entry) ~= "table" then return nil end
+    if not entry.itemID then return nil end
+    return tostring(entry.itemID) .. "::" .. tostring(entry.isOptional)
+  end
+
+  local function track(idx, entry)
+    if type(entry) ~= "table" then return end
+    local meta = indexMeta[idx] or {}
+    meta.slot = entry.slotIndex
+    meta.key = buildItemKey(entry)
+    indexMeta[idx] = meta
+    if meta.slot then slotToIndex[meta.slot] = idx end
+    if meta.key then itemKeyToIndex[meta.key] = idx end
+  end
+
+  local function untrack(idx)
+    local meta = indexMeta[idx]
+    if not meta then return end
+    if meta.slot and slotToIndex[meta.slot] == idx then
+      slotToIndex[meta.slot] = nil
+    end
+    if meta.key and itemKeyToIndex[meta.key] == idx then
+      itemKeyToIndex[meta.key] = nil
+    end
+    indexMeta[idx] = nil
+  end
+
+  local function append(entry)
+    local copy = copySingleReagentEntry(entry)
+    if not copy then return end
+    table.insert(merged, copy)
+    track(#merged, copy)
+  end
+
+  local function replace(idx, entry)
+    if not idx or not merged[idx] then return append(entry) end
+    local copy = copySingleReagentEntry(entry)
+    if not copy then return end
+    untrack(idx)
+    merged[idx] = copy
+    track(idx, copy)
+  end
+
+  if type(previous) == "table" then
+    for _, entry in ipairs(previous) do
+      append(entry)
     end
   end
-  return out
+
+  if type(current) == "table" then
+    for _, entry in ipairs(current) do
+      if type(entry) == "table" then
+        local idx
+        if entry.slotIndex and slotToIndex[entry.slotIndex] then
+          idx = slotToIndex[entry.slotIndex]
+        else
+          local key = buildItemKey(entry)
+          if key then
+            idx = itemKeyToIndex[key]
+          end
+        end
+        if idx then
+          replace(idx, entry)
+        else
+          append(entry)
+        end
+      end
+    end
+  end
+
+  return merged
 end
 
 local function collectReagentEntries(order)
@@ -615,18 +699,9 @@ function addon.personal.RecordOrderMeta(order)
       end
     end
   end
-  local provided = addon.personal.CopyProvidedReagents(order.reagents)
-  if (not provided or #provided == 0) and previous and type(previous.provided) == "table" then
-    provided = addon.personal.CopyProvidedReagents(previous.provided)
-  end
-  local storedRequired = copyReagentEntryList(required)
-  if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
-    storedRequired = copyReagentEntryList(previous.logRequired)
-  end
-  local storedOptional = copyReagentEntryList(optional)
-  if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
-    storedOptional = copyReagentEntryList(previous.logOptional)
-  end
+  local provided = mergeReagentEntryLists(addon.personal.CopyProvidedReagents(order.reagents), previous and previous.provided)
+  local storedRequired = mergeReagentEntryLists(required, previous and previous.logRequired)
+  local storedOptional = mergeReagentEntryLists(optional, previous and previous.logOptional)
   local meta = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
     faction     = addon.personal.GetFactionSmart(order),
@@ -704,12 +779,8 @@ function addon.personal.BuildPersonalOrderLogLines(order)
     end
   end
   if meta then
-    if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
-      requiredEntries = copyReagentEntryList(meta.logRequired)
-    end
-    if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
-      optionalEntries = copyReagentEntryList(meta.logOptional)
-    end
+    requiredEntries = mergeReagentEntryLists(requiredEntries, meta.logRequired)
+    optionalEntries = mergeReagentEntryLists(optionalEntries, meta.logOptional)
   end
 
   local missingItems = {}
