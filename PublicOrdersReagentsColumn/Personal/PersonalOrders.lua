@@ -1,12 +1,13 @@
 --[[
 Changes:
-* Personal order logs now separate required and optional reagents, display reagent quality, and fall back to cached data for recrafts.
-* Added caching of normalized reagent metadata for reuse when orders omit unchanged reagents.
-* Improved reagent name lookups by requesting missing item data to reduce raw itemID outputs.
+* Personal order logs now split required vs optional reagents, include reagent quality, and keep optional reagents visible on recrafts.
+* Normalized reagent metadata is cached and merged so recrafts that omit unchanged reagents still log every provided reagent.
+* Item names are requested from the client when missing to avoid raw itemID output in logs.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
-* Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Submit a recraft personal order that keeps its optional reagents and confirm the log still lists every optional reagent.
+* Manual: Submit a recraft personal order that changes just one optional reagent and confirm the unchanged reagents remain listed once the log updates.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -365,14 +366,56 @@ local function buildReagentDisplayStrings(entries)
   return strings
 end
 
+local function copyReagentEntry(entry)
+  if type(entry) ~= "table" then return nil end
+  local copy = {}
+  for k, v in pairs(entry) do copy[k] = v end
+  return copy
+end
+
 local function copyReagentEntryList(list)
   local out = {}
   if type(list) ~= "table" then return out end
   for _, entry in ipairs(list) do
-    if type(entry) == "table" then
-      local copy = {}
-      for k, v in pairs(entry) do copy[k] = v end
-      table.insert(out, copy)
+    local copy = copyReagentEntry(entry)
+    if copy then table.insert(out, copy) end
+  end
+  return out
+end
+
+local function buildReagentEntryKey(entry)
+  if type(entry) ~= "table" then return nil end
+  if entry.slotIndex then
+    return string.format("slot:%s", tostring(entry.slotIndex))
+  end
+  local itemPart = entry.itemID and string.format("item:%s", tostring(entry.itemID)) or "item:?"
+  local qualPart = entry.quality and string.format("q:%s", tostring(entry.quality)) or "q:?"
+  local namePart = entry.name and string.format("name:%s", tostring(entry.name)) or "name:?"
+  return table.concat({itemPart, qualPart, namePart}, "|")
+end
+
+local function mergeReagentEntryLists(primary, secondary)
+  local out, seen = {}, {}
+  if type(primary) == "table" then
+    for _, entry in ipairs(primary) do
+      local copy = copyReagentEntry(entry)
+      if copy then
+        table.insert(out, copy)
+        local key = buildReagentEntryKey(copy)
+        if key then seen[key] = true end
+      end
+    end
+  end
+  if type(secondary) == "table" then
+    for _, entry in ipairs(secondary) do
+      local copy = copyReagentEntry(entry)
+      if copy then
+        local key = buildReagentEntryKey(copy)
+        if not (key and seen[key]) then
+          table.insert(out, copy)
+          if key then seen[key] = true end
+        end
+      end
     end
   end
   return out
@@ -435,14 +478,8 @@ function addon.personal.RecordOrderMeta(order)
   if (not provided or #provided == 0) and previous and type(previous.provided) == "table" then
     provided = addon.personal.CopyProvidedReagents(previous.provided)
   end
-  local storedRequired = copyReagentEntryList(required)
-  if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
-    storedRequired = copyReagentEntryList(previous.logRequired)
-  end
-  local storedOptional = copyReagentEntryList(optional)
-  if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
-    storedOptional = copyReagentEntryList(previous.logOptional)
-  end
+  local storedRequired = mergeReagentEntryLists(required, previous and previous.logRequired)
+  local storedOptional = mergeReagentEntryLists(optional, previous and previous.logOptional)
   addon._porcOrderMetaByID[order.orderID] = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
     faction     = addon.personal.GetFactionSmart(order),
@@ -500,12 +537,8 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   if order.orderID and addon._porcOrderMetaByID then
     local meta = addon._porcOrderMetaByID[order.orderID]
     if meta then
-      if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
-        requiredEntries = copyReagentEntryList(meta.logRequired)
-      end
-      if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
-        optionalEntries = copyReagentEntryList(meta.logOptional)
-      end
+      requiredEntries = mergeReagentEntryLists(requiredEntries, meta.logRequired)
+      optionalEntries = mergeReagentEntryLists(optionalEntries, meta.logOptional)
     end
   end
 
