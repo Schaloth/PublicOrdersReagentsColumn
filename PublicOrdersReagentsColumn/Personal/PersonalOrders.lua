@@ -241,12 +241,6 @@ local function buildOrderAliasKeys(order)
       addAlias(aliases, string.format("cust:%s:spell:%s", customer, order.spellID))
     end
   end
-  if order.professionItemID and order.spellID then
-    addAlias(aliases, string.format("spell:%s:prof:%s", order.spellID, order.professionItemID))
-  end
-  if order.spellID and order.outputItemID then
-    addAlias(aliases, string.format("spell:%s:item:%s", order.spellID, order.outputItemID))
-  end
   return aliases
 end
 
