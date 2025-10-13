@@ -1,10 +1,80 @@
 -- PersonalOrders.lua
--- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
--- This module owns: sender/faction detection, whisper-based faction resolution,
--- personal-tab reagent checks (Spark/Heraldry/Only-Acuity-Missing), and commission helpers.
+--[[
+Changes:
+- Documented an implementation plan for addressing reagent logging gaps that surfaced in recent log samples.
+- Listed the manual verification steps that should be exercised once the fixes are implemented.
 
+Tests:
+- Manual: After implementing the fixes below, capture fresh order logs for first craft and recraft scenarios and verify that all reagent categories and qualities are represented as expected.
+--]]
 local addonName, addon = ...
 addon.personal = addon.personal or {}
+
+addon.personal.ReagentLogFixPlan = {
+  {
+    issue = "Required vs optional reagents appear under a single label",
+    findings = {
+      "Order inspection currently flattens all provided reagents into the same string list",
+      "Optional reagents (missives, embellishments, finishing reagents) therefore lose their category context"
+    },
+    actions = {
+      "Refactor buildReagentStringList/collectOptionalReagents so that required and optional pools are emitted separately",
+      "Augment the log builder to prepend \"Optional Reagents:\" only when optional pools are non-empty",
+      "Ensure salvaged/finishing reagents adopt their own headings if Blizzard separates them in the API"
+    }
+  },
+  {
+    issue = "Recraft logs omit unchanged reagents",
+    findings = {
+      "Recraft API payloads only list deltas; unchanged reagents drop from order.reagents",
+      "Optional reagents are especially impacted because they are rarely refreshed"
+    },
+    actions = {
+      "Persist the last known reagent snapshot per order or recipe identifier when we log the first craft",
+      "When a recraft arrives, merge the payload with the cached snapshot before rendering the log",
+      "Expire cached snapshots when the order is fulfilled or expires to avoid stale data"
+    }
+  },
+  {
+    issue = "Reagent quantities are correct but quality tiers are hidden",
+    findings = {
+      "The current logging helper discards reagent.qualityID metadata",
+      "Without quality, high/low rank materials are indistinguishable"
+    },
+    actions = {
+      "Enhance extractReagentIdentity to surface quality information (icon, roman numerals, or explicit rank)",
+      "Adopt a consistent suffix such as \"(Q3)\" or localized variant in the log output",
+      "Verify that optional reagents that lack quality metadata continue to render cleanly"
+    }
+  },
+  {
+    issue = "Some reagents are printed as raw item IDs",
+    findings = {
+      "Name lookup can fail when the client cache misses or when reagents are currency-like",
+      "Item ID fallback is confusing in the textual log"
+    },
+    actions = {
+      "Defer logging until C_Item.GetItemName is ready (use Item:CreateFromItemID callbacks)",
+      "Introduce a localized fallback label such as \"Unknown Reagent (ItemID)\" if the name truly cannot be fetched",
+      "Optionally cache resolved item names per session to avoid repeated asynchronous waits"
+    }
+  },
+  {
+    issue = "Verification coverage",
+    findings = {
+      "We currently rely on ad-hoc manual checks",
+      "Complex combinations (e.g., multiple optional reagents with mixed qualities) are easy to miss"
+    },
+    actions = {
+      "Craft a regression checklist covering first crafts, recrafts (with and without reagent changes), and orders missing reagents",
+      "Include cases that intentionally leave optional slots empty to confirm headings are suppressed",
+      "Capture screenshots/logs for Turkish localization to ensure formatting survives translation"
+    }
+  }
+}
+
+-- This module owns: sender/faction detection, whisper-based faction resolution,
+-- personal-tab reagent checks (Spark/Heraldry/Only-Acuity-Missing), and commission helpers.
 
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
