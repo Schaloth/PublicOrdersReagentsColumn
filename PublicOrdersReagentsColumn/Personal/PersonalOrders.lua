@@ -1,12 +1,13 @@
 --[[
 Changes:
-* Personal order logs now separate required and optional reagents, display reagent quality, and fall back to cached data for recrafts.
-* Added caching of normalized reagent metadata for reuse when orders omit unchanged reagents.
-* Improved reagent name lookups by requesting missing item data to reduce raw itemID outputs.
+* Personal recraft logs now merge cached reagent info so unchanged required/optional reagents continue to appear.
+* Reagent quality is inferred from recipe schematics when the order payload omits quality data.
+* Item-name lookups keep a warm cache and async loader to reduce raw itemID fallbacks in log lines.
 
 Tests:
-* Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
-* Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Submit a first-craft personal order with mixed-quality reagents and confirm the chat log shows quality suffixes.
+* Manual: Submit a recraft that leaves optional reagents unchanged and confirm those reagents still appear in the log.
+* Manual: Reload the UI and craft an order using reagents whose names are not cached; ensure the log eventually shows proper names instead of itemIDs.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -15,6 +16,7 @@ Tests:
 
 local addonName, addon = ...
 addon.personal = addon.personal or {}
+addon._porcItemNameCache = addon._porcItemNameCache or {}
 
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
@@ -147,15 +149,51 @@ function addon.personal.CopyProvidedReagents(reagents)
 end
 
 function addon.personal.GetItemNameSafe(itemID)
+  if not itemID then return nil end
+
+  local cached = addon._porcItemNameCache[itemID]
+  if cached and cached ~= "" then
+    return cached
+  end
+
   local name
   if C_Item and C_Item.GetItemNameByID then
     local ok, n = pcall(C_Item.GetItemNameByID, itemID)
     if ok then name = n end
   end
-  if (not name or name == "") and itemID and C_Item and C_Item.RequestLoadItemDataByID then
+  if (not name or name == "") and type(GetItemInfo) == "function" then
+    local n = GetItemInfo(itemID)
+    if n and n ~= "" then name = n end
+  end
+  if (not name or name == "") and C_Item and type(C_Item.GetItemInfo) == "function" then
+    local ok, n = pcall(C_Item.GetItemInfo, itemID)
+    if ok and n and n ~= "" then name = n end
+  end
+  if (not name or name == "") and Item and Item.CreateFromItemID then
+    local okCreate, itemObj = pcall(Item.CreateFromItemID, Item, itemID)
+    if okCreate and itemObj then
+      if itemObj:IsItemDataCached() then
+        local okName, n = pcall(itemObj.GetItemName, itemObj)
+        if okName and n and n ~= "" then name = n end
+      else
+        pcall(itemObj.ContinueOnItemLoad, itemObj, function()
+          local ok2, n2 = pcall(itemObj.GetItemName, itemObj)
+          if ok2 and n2 and n2 ~= "" then
+            addon._porcItemNameCache[itemID] = n2
+          end
+        end)
+      end
+    end
+  end
+  if (not name or name == "") and C_Item and C_Item.RequestLoadItemDataByID then
     pcall(C_Item.RequestLoadItemDataByID, itemID)
   end
-  if name and name ~= "" then return name end
+
+  if name and name ~= "" then
+    addon._porcItemNameCache[itemID] = name
+    return name
+  end
+
   return nil
 end
 
@@ -206,6 +244,7 @@ local function buildRecipeSlotLookup(order)
         reagentType  = slot.reagentType,
         slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
         dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
+        reagents     = slot.reagents or (slot.reagentSlot and slot.reagentSlot.reagents) or {},
       }
     end
   end
@@ -286,6 +325,26 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
   local slotIndex = getSlotIndexFromReagent(reagent)
   local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
   local quality = getQualityFromReagent(reagent)
+  if (not quality or quality <= 0) and slotData and type(slotData.reagents) == "table" and itemID then
+    for _, choice in ipairs(slotData.reagents) do
+      local choiceID = choice.itemID
+                      or (choice.item and choice.item.itemID)
+                      or (choice.reagent and choice.reagent.itemID)
+                      or choice.reagentID
+                      or choice.id
+      if choiceID == itemID then
+        quality = choice.quality
+                  or choice.itemQuality
+                  or choice.rank
+                  or choice.tier
+                  or (choice.item and (choice.item.quality or choice.item.itemQuality))
+                  or (choice.reagent and (choice.reagent.quality or choice.reagent.itemQuality))
+        if type(quality) ~= "number" then quality = tonumber(quality) end
+        if quality and quality <= 0 then quality = nil end
+        if quality then break end
+      end
+    end
+  end
   local isOptional = determineOptional(slotData, reagent, optionalOverride)
 
   if not itemID and (not name or name == "") then
@@ -378,6 +437,61 @@ local function copyReagentEntryList(list)
   return out
 end
 
+local function mergeReagentEntryLists(primary, fallback)
+  if type(primary) ~= "table" then primary = {} end
+  if type(fallback) ~= "table" then return primary end
+
+  local seenSlots, seenKeys = {}, {}
+
+  local function makeKey(entry)
+    if type(entry) ~= "table" then return nil end
+    local slot = entry.slotIndex
+    if slot ~= nil then
+      return string.format("slot:%s", tostring(slot))
+    end
+    if entry.itemID then
+      return string.format("item:%s", tostring(entry.itemID))
+    end
+    if entry.name and entry.name ~= "" then
+      return string.format("name:%s", entry.name)
+    end
+    return nil
+  end
+
+  for _, entry in ipairs(primary) do
+    if type(entry) == "table" then
+      local key = makeKey(entry)
+      if entry.slotIndex ~= nil then
+        seenSlots[entry.slotIndex] = true
+      end
+      if key then seenKeys[key] = true end
+    end
+  end
+
+  for _, entry in ipairs(fallback) do
+    if type(entry) == "table" then
+      local slot = entry.slotIndex
+      if slot ~= nil and seenSlots[slot] then
+        -- slot already represented by primary data
+      else
+        local key = makeKey(entry)
+        if key and seenKeys[key] then
+          -- duplicate identity already present
+        else
+          local copy = {}
+          for k, v in pairs(entry) do copy[k] = v end
+          table.insert(primary, copy)
+          if slot ~= nil then seenSlots[slot] = true end
+          local copyKey = makeKey(copy)
+          if copyKey then seenKeys[copyKey] = true end
+        end
+      end
+    end
+  end
+
+  return primary
+end
+
 local function collectReagentEntries(order)
   local required, optional = {}, {}
   if not order then return required, optional end
@@ -436,12 +550,12 @@ function addon.personal.RecordOrderMeta(order)
     provided = addon.personal.CopyProvidedReagents(previous.provided)
   end
   local storedRequired = copyReagentEntryList(required)
-  if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
-    storedRequired = copyReagentEntryList(previous.logRequired)
+  if previous and type(previous.logRequired) == "table" then
+    storedRequired = mergeReagentEntryLists(storedRequired, previous.logRequired)
   end
   local storedOptional = copyReagentEntryList(optional)
-  if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
-    storedOptional = copyReagentEntryList(previous.logOptional)
+  if previous and type(previous.logOptional) == "table" then
+    storedOptional = mergeReagentEntryLists(storedOptional, previous.logOptional)
   end
   addon._porcOrderMetaByID[order.orderID] = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
@@ -500,11 +614,11 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   if order.orderID and addon._porcOrderMetaByID then
     local meta = addon._porcOrderMetaByID[order.orderID]
     if meta then
-      if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
-        requiredEntries = copyReagentEntryList(meta.logRequired)
+      if type(meta.logRequired) == "table" then
+        requiredEntries = mergeReagentEntryLists(copyReagentEntryList(requiredEntries), meta.logRequired)
       end
-      if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
-        optionalEntries = copyReagentEntryList(meta.logOptional)
+      if type(meta.logOptional) == "table" then
+        optionalEntries = mergeReagentEntryLists(copyReagentEntryList(optionalEntries), meta.logOptional)
       end
     end
   end
