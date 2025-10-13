@@ -1,13 +1,15 @@
 --[[
 Changes:
-* Added alternate metadata caching so recraft orders reuse reagent details even when Blizzard omits unchanged optional reagents.
-* Tracked pending reagent item data to re-log personal orders once item names load, preventing raw itemID output.
-* Extended reagent quality detection to handle additional item fields so quality ranks appear in logs.
+* Added persistent reagent metadata caching so recraft orders can reuse unchanged optional reagents even after a UI reload.
+* Ensured recraft metadata always rehydrates from persistent caches before overwriting empty reagent lists.
+* Extended reagent quality detection by capturing schematic slot options, allowing logs to recover rank/quality even when missing on order data.
+* Kept the existing pending-item tracking so itemIDs are re-logged once names load.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
-* Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Submit a recraft personal order reusing optional reagents (after a /reload for persistence) and verify unchanged optional reagents still appear in the log.
 * Manual: Trigger a personal order while item data is still loading (e.g., relog then open orders) and verify the log eventually shows item names instead of itemIDs.
+* Manual: Check a recipe that supports multiple quality ranks and confirm the log prints the expected (Q#) suffix.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -317,6 +319,8 @@ addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
 local OPTIONAL_SLOT_TYPE_IDS = {}
 local OPTIONAL_SLOT_TYPE_NAMES = {}
 
+local getQualityFromReagent
+
 local function registerOptionalType(value, name)
   if value ~= nil then OPTIONAL_SLOT_TYPE_IDS[value] = true end
   if name and name ~= "" then OPTIONAL_SLOT_TYPE_NAMES[string.lower(name)] = true end
@@ -354,12 +358,51 @@ local function buildRecipeSlotLookup(order)
                 or slot.slotID
                 or slot.slot
     if idx then
-      lookup[idx] = {
-        required     = slot.required,
-        reagentType  = slot.reagentType,
-        slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
-        dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
-      }
+      local entry = lookup[idx]
+      if not entry then
+        entry = {}
+        lookup[idx] = entry
+      end
+      entry.required     = slot.required or entry.required
+      entry.reagentType  = slot.reagentType or entry.reagentType
+      entry.slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType) or entry.slotType
+      entry.dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType) or entry.dataSlotType
+      entry.choices      = entry.choices or {}
+
+      local function pushChoices(list)
+        if type(list) ~= "table" then return end
+        for _, choice in ipairs(list) do
+          if type(choice) == "table" then
+            local itemID = choice.itemID
+                         or choice.reagentItemID
+                         or (choice.item and choice.item.itemID)
+                         or choice.reagentID
+            if itemID then
+              local quality = getQualityFromReagent and getQualityFromReagent(choice)
+              if not quality or quality <= 0 then
+                quality = choice.quality
+                       or choice.itemQuality
+                       or choice.itemQualityID
+                       or choice.itemQualityId
+                       or choice.rank
+                       or choice.tier
+                       or choice.qualityID
+                       or choice.qualityId
+                       or choice.qualityTier
+                       or choice.qualityLevel
+              end
+              table.insert(entry.choices, {
+                itemID  = itemID,
+                quality = quality,
+              })
+            end
+          end
+        end
+      end
+
+      pushChoices(slot.reagents)
+      if slot.reagentSlot and slot.reagentSlot.reagents then pushChoices(slot.reagentSlot.reagents) end
+      if slot.slotInfo and slot.slotInfo.reagents then pushChoices(slot.slotInfo.reagents) end
     end
   end
   return lookup
@@ -378,7 +421,7 @@ local function getSlotIndexFromReagent(reagent)
       or reagent.index
 end
 
-local function getQualityFromReagent(reagent)
+function getQualityFromReagent(reagent)
   local quality = reagent.quality
                   or reagent.itemQuality
                   or reagent.itemQualityID
@@ -449,6 +492,20 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
   local slotIndex = getSlotIndexFromReagent(reagent)
   local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
   local quality = getQualityFromReagent(reagent)
+  if (not quality or quality <= 0) and slotData and type(slotData.choices) == "table" and itemID then
+    for _, choice in ipairs(slotData.choices) do
+      if choice and choice.itemID == itemID then
+        local q = choice.quality
+        if not q or q <= 0 then
+          q = getQualityFromReagent(choice) or 0
+        end
+        if q and q > 0 then
+          quality = q
+          break
+        end
+      end
+    end
+  end
   local isOptional = determineOptional(slotData, reagent, optionalOverride)
 
   if not itemID and (not name or name == "") then
@@ -549,6 +606,74 @@ local function copyReagentEntryList(list)
   return out
 end
 
+local function ensurePersistentReagentCache()
+  addon.db = addon.db or {}
+  addon.db.global = addon.db.global or {}
+  addon.db.global.personalReagentCache = addon.db.global.personalReagentCache or {}
+  return addon.db.global.personalReagentCache
+end
+
+local function isPersistentReagentKey(key)
+  if type(key) ~= "string" then return false end
+  return key:find("item:", 1, true)
+      or key:find("itemguid:", 1, true)
+      or key:find("spellitem:", 1, true)
+      or key:find("spellitemguid:", 1, true)
+end
+
+local MAX_PERSISTENT_REAGENT_KEYS = 200
+
+local function prunePersistentReagentCache(cache)
+  local count = 0
+  for _ in pairs(cache) do count = count + 1 end
+  if count <= MAX_PERSISTENT_REAGENT_KEYS then return end
+  local entries = {}
+  for key, data in pairs(cache) do
+    table.insert(entries, { key = key, time = data and data.time or 0 })
+  end
+  table.sort(entries, function(a, b) return (a.time or 0) < (b.time or 0) end)
+  local toTrim = count - MAX_PERSISTENT_REAGENT_KEYS
+  for i = 1, toTrim do
+    local victim = entries[i]
+    if victim and victim.key then
+      cache[victim.key] = nil
+    end
+  end
+end
+
+local function storePersistentReagentMeta(keys, required, optional)
+  if type(keys) ~= "table" then return end
+  local cache = ensurePersistentReagentCache()
+  local timestamp = (type(time) == "function") and time() or 0
+  for _, key in ipairs(keys) do
+    if isPersistentReagentKey(key) then
+      cache[key] = {
+        required = copyReagentEntryList(required),
+        optional = copyReagentEntryList(optional),
+        time     = timestamp,
+      }
+    end
+  end
+  prunePersistentReagentCache(cache)
+end
+
+local function fetchPersistentReagentMeta(keys)
+  if type(keys) ~= "table" then return nil end
+  local cache = ensurePersistentReagentCache()
+  for _, key in ipairs(keys) do
+    if isPersistentReagentKey(key) then
+      local stored = cache[key]
+      if stored then
+        return {
+          logRequired = copyReagentEntryList(stored.required),
+          logOptional = copyReagentEntryList(stored.optional),
+        }
+      end
+    end
+  end
+  return nil
+end
+
 local function collectReagentEntries(order)
   local required, optional = {}, {}
   if not order then return required, optional end
@@ -615,6 +740,9 @@ function addon.personal.RecordOrderMeta(order)
       end
     end
   end
+  if not previous then
+    previous = fetchPersistentReagentMeta(altKeys)
+  end
   local provided = addon.personal.CopyProvidedReagents(order.reagents)
   if (not provided or #provided == 0) and previous and type(previous.provided) == "table" then
     provided = addon.personal.CopyProvidedReagents(previous.provided)
@@ -645,6 +773,7 @@ function addon.personal.RecordOrderMeta(order)
     for _, key in ipairs(altKeys) do
       addon._porcOrderMetaByAltKey[key] = meta
     end
+    storePersistentReagentMeta(altKeys, storedRequired, storedOptional)
   end
 end
 
@@ -702,6 +831,9 @@ function addon.personal.BuildPersonalOrderLogLines(order)
         break
       end
     end
+  end
+  if not meta then
+    meta = fetchPersistentReagentMeta(altKeys)
   end
   if meta then
     if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
