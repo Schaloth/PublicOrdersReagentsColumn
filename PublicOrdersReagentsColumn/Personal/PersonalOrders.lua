@@ -1,3 +1,15 @@
+--[[
+Changes (2025-02-14):
+- Separate required vs optional reagents when logging personal orders.
+- Preserve optional reagents for recraft orders via cached metadata.
+- Include reagent quality (if known) in logged reagent strings.
+- Improve reagent name resolution fallbacks for itemID-only cases.
+
+Manual tests to run:
+- Accept a first-craft personal order containing optional reagents and verify chat log shows "Optional Reagents" line with correct qualities.
+- Accept a recraft personal order without changing optional reagents and verify the chat log still lists the optional reagents.
+- Verify reagents with unloaded item data resolve their names after item data loads (e.g., shift-click reagent links).
+]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
 -- This module owns: sender/faction detection, whisper-based faction resolution,
@@ -136,6 +148,19 @@ function addon.personal.CopyProvidedReagents(reagents)
   return out
 end
 
+local function deepCopyMatching(list, predicate)
+  local out = {}
+  if type(list) ~= "table" then return out end
+  for _, r in ipairs(list) do
+    if predicate == nil or predicate(r) then
+      local copy = {}
+      for k, v in pairs(r) do copy[k] = v end
+      table.insert(out, copy)
+    end
+  end
+  return out
+end
+
 function addon.personal.RecordOrderMeta(order)
   if not order or not order.orderID then return end
   addon._porcOrderMetaByID[order.orderID] = {
@@ -146,6 +171,17 @@ function addon.personal.RecordOrderMeta(order)
     spellID   = order.spellID,
     isRecraft = order.isRecraft,
     provided  = addon.personal.CopyProvidedReagents(order.reagents),
+    optionalFromRequired = addon.personal.CopyProvidedReagents(deepCopyMatching(order.reagents, function(r)
+      local meta = addon.personal.BuildReagentMeta and addon.personal.BuildReagentMeta(r)
+      if meta and addon.personal.ReagentIsRequired then
+        return not addon.personal.ReagentIsRequired(meta)
+      end
+      return false
+    end)),
+    optional  = addon.personal.CopyProvidedReagents(order.optionalReagents),
+    finishing = addon.personal.CopyProvidedReagents(order.finishingReagents),
+    modifiers = addon.personal.CopyProvidedReagents(order.modifiers),
+    salvaged  = addon.personal.CopyProvidedReagents(order.salvagedReagents),
   }
 end
 
@@ -156,12 +192,84 @@ function addon.personal.GetItemNameSafe(itemID)
     if ok then name = n end
   end
   if name and name ~= "" then return name end
+  if itemID and C_Item and C_Item.RequestLoadItemDataByID then
+    pcall(C_Item.RequestLoadItemDataByID, itemID)
+  end
+  if itemID then
+    local n2 = GetItemInfo and GetItemInfo(itemID)
+    if n2 and n2 ~= "" then return n2 end
+  end
   return nil
 end
 
 addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
 
-local function extractReagentIdentity(reagent)
+local CRAFTING_REAGENT_TYPE = Enum and Enum.CraftingReagentType or {}
+local CRAFTING_REAGENT_TYPE_BASIC = CRAFTING_REAGENT_TYPE.Basic
+local CRAFTING_REAGENT_TYPE_OPTIONAL = CRAFTING_REAGENT_TYPE.Optional
+local CRAFTING_REAGENT_TYPE_FINISHING = CRAFTING_REAGENT_TYPE.Finishing
+
+local function coerceNumber(n)
+  if type(n) == "number" then return n end
+  if type(n) == "string" then
+    local tn = tonumber(n)
+    if tn then return tn end
+  end
+  return nil
+end
+
+local function extractQuantity(reagent)
+  local quantity = reagent.quantity
+                  or (reagent.item and reagent.item.quantity)
+                  or (reagent.reagent and reagent.reagent.quantity)
+                  or reagent.quantityRequired
+                  or reagent.amount
+  quantity = coerceNumber(quantity) or 0
+  if quantity < 0 then quantity = 0 end
+  return quantity
+end
+
+local function detectReagentType(reagent)
+  return reagent.reagentType
+      or reagent.craftingReagentType
+      or (reagent.item and (reagent.item.reagentType or reagent.item.craftingReagentType))
+      or (reagent.reagent and (reagent.reagent.reagentType or reagent.reagent.craftingReagentType))
+      or reagent.type
+      or (reagent.slotInfo and reagent.slotInfo.slotType)
+end
+
+local function detectReagentQuality(reagent)
+  local quality = reagent.quality
+                or reagent.rank
+                or reagent.qualityID
+                or reagent.qualityTier
+                or reagent.itemQuality
+                or reagent.itemQualityID
+                or (reagent.item and (reagent.item.quality or reagent.item.rank or reagent.item.itemQuality or reagent.item.itemQualityID))
+                or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.rank or reagent.reagent.itemQuality or reagent.reagent.itemQualityID))
+                or (reagent.slotInfo and reagent.slotInfo.quality)
+  return coerceNumber(quality)
+end
+
+local function detectReagentRequired(reagent)
+  local required = reagent.required
+                or reagent.isRequired
+                or (reagent.reagent and (reagent.reagent.required or reagent.reagent.isRequired))
+                or (reagent.slotInfo and reagent.slotInfo.required)
+  if required ~= nil then
+    return not not required
+  end
+  local optional = reagent.optional
+                or reagent.isOptional
+                or (reagent.reagent and (reagent.reagent.optional or reagent.reagent.isOptional))
+                or (reagent.slotInfo and reagent.slotInfo.optional)
+  if optional ~= nil then
+    return not optional
+  end
+  return nil
+end
+
+function addon.personal.BuildReagentMeta(reagent)
   if type(reagent) ~= "table" then return nil end
 
   local itemID = reagent.itemID
@@ -169,13 +277,10 @@ local function extractReagentIdentity(reagent)
                   or (reagent.reagent and reagent.reagent.itemID)
                   or reagent.reagentID
                   or reagent.id
-  local quantity = reagent.quantity
-                  or (reagent.item and reagent.item.quantity)
-                  or (reagent.reagent and reagent.reagent.quantity)
-                  or reagent.quantityRequired
-                  or reagent.amount
-  if type(quantity) ~= "number" then quantity = tonumber(quantity) end
-  if quantity and quantity < 0 then quantity = 0 end
+  local quantity = extractQuantity(reagent)
+  local quality = detectReagentQuality(reagent)
+  local slotType = detectReagentType(reagent)
+  local required = detectReagentRequired(reagent)
 
   local name = reagent.itemName
                or (reagent.item and reagent.item.itemName)
@@ -186,69 +291,158 @@ local function extractReagentIdentity(reagent)
     name = addon.personal.GetItemNameSafe(itemID)
   end
 
-  return itemID, name, quantity
+  return {
+    itemID   = itemID,
+    name     = name,
+    quantity = quantity,
+    quality  = quality,
+    slotType = slotType,
+    required = required,
+    raw      = reagent,
+  }
 end
 
-local function buildReagentStringList(list)
-  local aggregate, order = {}, {}
-  if type(list) ~= "table" then return order end
+function addon.personal.ReagentIsRequired(meta)
+  if not meta then return true end
+  if meta.slotType == CRAFTING_REAGENT_TYPE_OPTIONAL or meta.slotType == CRAFTING_REAGENT_TYPE_FINISHING then
+    return false
+  end
+  if meta.slotType ~= nil then
+    if CRAFTING_REAGENT_TYPE_BASIC ~= nil then
+      return meta.slotType == CRAFTING_REAGENT_TYPE_BASIC
+    end
+  end
+  if meta.required ~= nil then
+    return meta.required
+  end
+  return true
+end
+
+local function reagentKey(meta, includeQuality)
+  local base = meta.itemID or meta.name or tostring(meta.raw)
+  if includeQuality and meta.quality and meta.quality > 0 then
+    return string.format("%s#Q%d", tostring(base), meta.quality)
+  end
+  return base
+end
+
+local function ensureAggregate(state)
+  if state then return state end
+  return { aggregate = {}, order = {} }
+end
+
+local function addReagentsToAggregate(list, opts, state)
+  state = ensureAggregate(state)
+  if type(list) ~= "table" then return state end
 
   for _, reagent in ipairs(list) do
-    local itemID, name, quantity = extractReagentIdentity(reagent)
-    if itemID or (name and name ~= "") then
-      local key = itemID or name or tostring(reagent)
-      if not aggregate[key] then
-        aggregate[key] = { qty = 0, hasQuantity = false, name = name }
-        table.insert(order, key)
+    local meta = addon.personal.BuildReagentMeta(reagent)
+    if meta and (meta.itemID or (meta.name and meta.name ~= "")) then
+      local include = true
+      if opts and type(opts.filter) == "function" then
+        include = opts.filter(meta)
       end
-      local entry = aggregate[key]
-      if name and name ~= "" and not entry.name then
-        entry.name = name
-      end
-      if quantity and quantity > 0 then
-        entry.qty = entry.qty + quantity
-        entry.hasQuantity = true
+      if include then
+        local key = reagentKey(meta, not (opts and opts.includeQualityKey == false))
+        local entry = state.aggregate[key]
+        local skipQuantity = false
+        if not entry then
+          entry = {
+            qty = 0,
+            hasQuantity = false,
+            name = meta.name,
+            itemID = meta.itemID,
+            quality = meta.quality,
+          }
+          state.aggregate[key] = entry
+          table.insert(state.order, key)
+        else
+          if meta.name and meta.name ~= "" and (not entry.name or entry.name == "") then
+            entry.name = meta.name
+          end
+          if entry.itemID == nil then entry.itemID = meta.itemID end
+          if entry.quality == nil then entry.quality = meta.quality end
+          if opts and opts.onlyIfMissing then
+            skipQuantity = true
+          end
+        end
+        if meta.quantity and meta.quantity > 0 and not skipQuantity then
+          entry.qty = entry.qty + meta.quantity
+          entry.hasQuantity = true
+        end
       end
     end
   end
 
+  return state
+end
+
+local function finalizeAggregate(state)
   local strings = {}
-  for _, key in ipairs(order) do
-    local entry = aggregate[key]
-    local displayName = entry.name
-    if (not displayName or displayName == "") and type(key) == "number" then
-      displayName = addon.personal.GetItemNameSafe(key)
+  if not state or not state.order then return strings end
+
+  for _, key in ipairs(state.order) do
+    local entry = state.aggregate[key]
+    local displayName = entry and entry.name
+    if (not displayName or displayName == "") and entry and entry.itemID and type(entry.itemID) == "number" then
+      displayName = addon.personal.GetItemNameSafe(entry.itemID)
     end
     if not displayName or displayName == "" then
-      displayName = tostring(key)
+      displayName = tostring(entry.itemID or key)
     end
 
-    if entry.hasQuantity and entry.qty > 0 then
-      table.insert(strings, string.format("%dx %s", entry.qty, displayName))
+    local suffix = ""
+    if entry and entry.quality and entry.quality > 0 then
+      suffix = string.format(" (Q%d)", entry.quality)
+    end
+
+    if entry and entry.hasQuantity and entry.qty > 0 then
+      table.insert(strings, string.format("%dx %s%s", entry.qty, displayName, suffix))
     else
-      table.insert(strings, displayName)
+      table.insert(strings, string.format("%s%s", displayName, suffix))
     end
   end
 
   return strings
 end
 
+local function buildReagentStringList(list, opts)
+  local state = addReagentsToAggregate(list, opts)
+  return finalizeAggregate(state)
+end
+
+local function buildReagentStringListInto(state, list, opts)
+  state = addReagentsToAggregate(list, opts, state)
+  return state
+end
+
 local function collectOptionalReagents(order)
-  local optional = {}
-  local function append(list)
-    local parts = buildReagentStringList(list)
-    for _, text in ipairs(parts) do
-      table.insert(optional, text)
+  local optionalState = ensureAggregate()
+  if not order then return finalizeAggregate(optionalState) end
+
+  local optionalFilter = function(meta)
+    return not addon.personal.ReagentIsRequired(meta)
+  end
+
+  optionalState = buildReagentStringListInto(optionalState, order.reagents, { filter = optionalFilter })
+  optionalState = buildReagentStringListInto(optionalState, order.optionalReagents, {})
+  optionalState = buildReagentStringListInto(optionalState, order.finishingReagents, {})
+  optionalState = buildReagentStringListInto(optionalState, order.modifiers, {})
+  optionalState = buildReagentStringListInto(optionalState, order.salvagedReagents, {})
+
+  if order.orderID then
+    local meta = addon._porcOrderMetaByID and addon._porcOrderMetaByID[order.orderID]
+    if meta then
+      local missingOpts = { onlyIfMissing = true }
+      optionalState = buildReagentStringListInto(optionalState, meta.optionalFromRequired, missingOpts)
+      optionalState = buildReagentStringListInto(optionalState, meta.optional, missingOpts)
+      optionalState = buildReagentStringListInto(optionalState, meta.finishing, missingOpts)
+      optionalState = buildReagentStringListInto(optionalState, meta.modifiers, missingOpts)
+      optionalState = buildReagentStringListInto(optionalState, meta.salvaged, missingOpts)
     end
   end
 
-  if not order then return optional end
-  append(order.optionalReagents)
-  append(order.finishingReagents)
-  append(order.modifiers)
-  append(order.salvagedReagents)
-
-  return optional
+  return finalizeAggregate(optionalState)
 end
 
 local function getOrderItemName(order)
@@ -291,7 +485,10 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   local lines = {}
   table.insert(lines, string.format("%s: %s", itemName, senderName))
 
-  local providedStrings = buildReagentStringList(order.reagents)
+  local providedState = ensureAggregate()
+  providedState = buildReagentStringListInto(providedState, order.reagents, { filter = addon.personal.ReagentIsRequired })
+  providedState = buildReagentStringListInto(providedState, order.requiredReagents, {})
+  local providedStrings = finalizeAggregate(providedState)
   if #providedStrings > 0 then
     table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
   else
