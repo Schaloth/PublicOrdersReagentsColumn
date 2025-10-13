@@ -1,13 +1,13 @@
 --[[
 Changes:
-* Added alternate metadata caching so recraft orders reuse reagent details even when Blizzard omits unchanged optional reagents.
-* Tracked pending reagent item data to re-log personal orders once item names load, preventing raw itemID output.
-* Extended reagent quality detection to handle additional item fields so quality ranks appear in logs.
+* Recraft logs now merge previously recorded reagents so unchanged required/optional reagents (Spark, Heraldry, missives, etc.) always appear.
+* Personal order metadata storage also keeps old reagents when Blizzard only reports the changed slots.
+* Reagent quality parsing recognises additional quality/rank fields (selectedQuality, craftingQualityID, craftingReagentQuality, etc.).
 
 Tests:
-* Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
-* Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
-* Manual: Trigger a personal order while item data is still loading (e.g., relog then open orders) and verify the log eventually shows item names instead of itemIDs.
+* Manual: Submit a first-craft personal order with optional reagents and verify the chat log lists every reagent with its quality rank.
+* Manual: Submit a recraft personal order without changing optional reagents and verify the log still shows all optional reagents.
+* Manual: Submit a recraft that changes one optional reagent and verify unchanged reagents remain listed once more.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -378,7 +378,7 @@ local function getSlotIndexFromReagent(reagent)
       or reagent.index
 end
 
-local function getQualityFromReagent(reagent)
+local function getQualityFromReagent(reagent, slotData)
   local quality = reagent.quality
                   or reagent.itemQuality
                   or reagent.itemQualityID
@@ -390,11 +390,29 @@ local function getQualityFromReagent(reagent)
                   or reagent.qualityTier
                   or reagent.qualityLevel
                   or reagent.craftingQuality
+                  or reagent.craftingQualityID
+                  or reagent.craftingQualityId
+                  or reagent.craftingQualityRank
+                  or reagent.craftingReagentQuality
+                  or reagent.craftingReagentQualityID
+                  or reagent.craftingReagentQualityId
+                  or reagent.selectedQuality
+                  or reagent.selectedQualityID
+                  or reagent.selectedQualityId
+                  or reagent.reagentQuality
+                  or reagent.reagentQualityID
+                  or reagent.reagentQualityId
+                  or reagent.customerReagentQuality
+                  or reagent.customerReagentQualityID
+                  or reagent.customerReagentQualityId
                   or reagent.bonusItemQuality
                   or (reagent.item and (reagent.item.quality or reagent.item.itemQuality))
                   or (reagent.item and (reagent.item.itemQualityID or reagent.item.itemQualityId))
                   or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality))
                   or (reagent.reagent and (reagent.reagent.itemQualityID or reagent.reagent.itemQualityId))
+                  or (reagent.reagent and (reagent.reagent.craftingQuality or reagent.reagent.craftingQualityID))
+                  or (reagent.reagent and (reagent.reagent.selectedQuality or reagent.reagent.selectedQualityID))
+                  or (slotData and (slotData.craftingQuality or slotData.selectedQuality or slotData.reagentQuality))
   if type(quality) ~= "number" then quality = tonumber(quality) end
   if quality and quality <= 0 then quality = nil end
   return quality
@@ -448,7 +466,7 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
 
   local slotIndex = getSlotIndexFromReagent(reagent)
   local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
-  local quality = getQualityFromReagent(reagent)
+  local quality = getQualityFromReagent(reagent, slotData)
   local isOptional = determineOptional(slotData, reagent, optionalOverride)
 
   if not itemID and (not name or name == "") then
@@ -549,6 +567,53 @@ local function copyReagentEntryList(list)
   return out
 end
 
+local function cloneReagentEntry(entry)
+  if type(entry) ~= "table" then return nil end
+  local copy = {}
+  for k, v in pairs(entry) do copy[k] = v end
+  return copy
+end
+
+local function buildReagentEntryKey(entry)
+  if type(entry) ~= "table" then return nil end
+  if entry.slotIndex ~= nil and entry.slotIndex ~= 0 then
+    return string.format("slot:%s", tostring(entry.slotIndex))
+  end
+  if entry.itemID then
+    local qual = entry.quality or "-"
+    return string.format("item:%s:q:%s", tostring(entry.itemID), tostring(qual))
+  end
+  if entry.name and entry.name ~= "" then
+    local qual = entry.quality or "-"
+    return string.format("name:%s:q:%s", string.lower(tostring(entry.name)), tostring(qual))
+  end
+  return tostring(entry)
+end
+
+local function mergeReagentEntryList(into, fallback)
+  if type(into) ~= "table" then into = {} end
+  if type(fallback) ~= "table" then return into end
+
+  local seen = {}
+  for _, entry in ipairs(into) do
+    local key = buildReagentEntryKey(entry)
+    if key then seen[key] = true end
+  end
+
+  for _, entry in ipairs(fallback) do
+    local key = buildReagentEntryKey(entry)
+    if key and not seen[key] then
+      local clone = cloneReagentEntry(entry)
+      if clone then
+        table.insert(into, clone)
+        seen[key] = true
+      end
+    end
+  end
+
+  return into
+end
+
 local function collectReagentEntries(order)
   local required, optional = {}, {}
   if not order then return required, optional end
@@ -620,12 +685,12 @@ function addon.personal.RecordOrderMeta(order)
     provided = addon.personal.CopyProvidedReagents(previous.provided)
   end
   local storedRequired = copyReagentEntryList(required)
-  if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
-    storedRequired = copyReagentEntryList(previous.logRequired)
+  if previous and type(previous.logRequired) == "table" then
+    storedRequired = mergeReagentEntryList(storedRequired, previous.logRequired)
   end
   local storedOptional = copyReagentEntryList(optional)
-  if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
-    storedOptional = copyReagentEntryList(previous.logOptional)
+  if previous and type(previous.logOptional) == "table" then
+    storedOptional = mergeReagentEntryList(storedOptional, previous.logOptional)
   end
   local meta = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
@@ -704,11 +769,11 @@ function addon.personal.BuildPersonalOrderLogLines(order)
     end
   end
   if meta then
-    if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
-      requiredEntries = copyReagentEntryList(meta.logRequired)
+    if type(meta.logRequired) == "table" then
+      requiredEntries = mergeReagentEntryList(requiredEntries, meta.logRequired)
     end
-    if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
-      optionalEntries = copyReagentEntryList(meta.logOptional)
+    if type(meta.logOptional) == "table" then
+      optionalEntries = mergeReagentEntryList(optionalEntries, meta.logOptional)
     end
   end
 
