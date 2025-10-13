@@ -1,12 +1,13 @@
 --[[
 Changes:
-* Personal order logs now separate required and optional reagents, display reagent quality, and fall back to cached data for recrafts.
-* Added caching of normalized reagent metadata for reuse when orders omit unchanged reagents.
-* Improved reagent name lookups by requesting missing item data to reduce raw itemID outputs.
+* Added alternate metadata caching so recraft orders reuse reagent details even when Blizzard omits unchanged optional reagents.
+* Tracked pending reagent item data to re-log personal orders once item names load, preventing raw itemID output.
+* Extended reagent quality detection to handle additional item fields so quality ranks appear in logs.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
 * Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Trigger a personal order while item data is still loading (e.g., relog then open orders) and verify the log eventually shows item names instead of itemIDs.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -42,6 +43,158 @@ addon._porcKnownSparkIDs = addon._porcKnownSparkIDs or {
 }
 addon._porcSparkCache = addon._porcSparkCache or {}
 addon._porcHeraldryCache = addon._porcHeraldryCache or {}
+addon._porcOrderMetaByAltKey = addon._porcOrderMetaByAltKey or {}
+addon._porcPendingPersonalLogOrders = addon._porcPendingPersonalLogOrders or {}
+addon._porcPendingPersonalLogByItem = addon._porcPendingPersonalLogByItem or {}
+
+local function normalizeMetaKeyValue(value, makeLower)
+  if type(value) == "number" then
+    if value == 0 then return nil end
+    value = tostring(value)
+  elseif type(value) ~= "string" then
+    return nil
+  end
+  if value == "" then return nil end
+  if makeLower then
+    value = string.lower(value)
+  end
+  return value
+end
+
+local function buildOrderMetaAltKeys(order)
+  local keys = {}
+  if not order then return keys end
+
+  local function addKey(key)
+    if key and key ~= "" then
+      table.insert(keys, key)
+    end
+  end
+
+  local spellID = order.spellID or order.recipeID or order.skillLineAbilityID or order.outputItemID or order.itemID
+  local outputItemID = order.outputItemID or order.itemID or order.resultItemID or order.recipeItemID
+  local customerGUID = normalizeMetaKeyValue(addon.personal.GetOrderCustomerGUID(order))
+  local customerName = normalizeMetaKeyValue(addon.personal.GetSenderNameFromOrder(order), true)
+
+  if customerGUID then addKey("guid:" .. customerGUID) end
+  if customerName then addKey("name:" .. customerName) end
+  if outputItemID then addKey("item:" .. tostring(outputItemID)) end
+
+  if spellID then
+    if customerGUID then addKey(string.format("spellguid:%s:%s", tostring(spellID), customerGUID)) end
+    if customerName then addKey(string.format("spellname:%s:%s", tostring(spellID), customerName)) end
+    if outputItemID then addKey(string.format("spellitem:%s:%s", tostring(spellID), tostring(outputItemID))) end
+  end
+
+  local guidCandidates = {
+    order.itemGUID, order.itemGuid, order.outputItemGUID, order.outputItemGuid,
+    order.resultItemGUID, order.resultItemGuid, order.recraftItemGUID, order.recraftItemGuid,
+    order.craftingItemGUID, order.craftingItemGuid,
+  }
+  for _, candidate in ipairs(guidCandidates) do
+    local value = normalizeMetaKeyValue(candidate)
+    if value then
+      addKey("itemguid:" .. value)
+      if spellID then
+        addKey(string.format("spellitemguid:%s:%s", tostring(spellID), value))
+      end
+    end
+  end
+
+  return keys
+end
+
+local function computePersonalOrderCacheKey(order)
+  if not order then return nil end
+  local key = order.orderID or order.orderId or order.id
+  if key then return key end
+  local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
+  local spellKey = order.spellID or order.recipeID or order.skillLineAbilityID or order.outputItemID or order.itemID or 0
+  local timeKey = order.creationTime or order.expirationTime or order.expiration or order.timeRemaining or 0
+  return string.format("anon:%s:%s:%s", tostring(senderName), tostring(spellKey), tostring(timeKey))
+end
+
+local function clearPendingPersonalOrder(cacheKey)
+  if not cacheKey then return end
+  local pending = addon._porcPendingPersonalLogOrders[cacheKey]
+  if not pending then return end
+  addon._porcPendingPersonalLogOrders[cacheKey] = nil
+  if pending.items then
+    for itemID in pairs(pending.items) do
+      local bucket = addon._porcPendingPersonalLogByItem[itemID]
+      if bucket then
+        bucket[cacheKey] = nil
+        if not next(bucket) then
+          addon._porcPendingPersonalLogByItem[itemID] = nil
+        end
+      end
+    end
+  end
+end
+
+local function registerPendingPersonalOrder(cacheKey, order, missingItems)
+  if not cacheKey or not order or type(missingItems) ~= "table" then return false end
+
+  local pending = addon._porcPendingPersonalLogOrders[cacheKey]
+  if not pending then
+    pending = { order = order, items = {} }
+    addon._porcPendingPersonalLogOrders[cacheKey] = pending
+  else
+    pending.order = order
+    if pending.items then
+      for itemID in pairs(pending.items) do
+        local bucket = addon._porcPendingPersonalLogByItem[itemID]
+        if bucket then
+          bucket[cacheKey] = nil
+          if not next(bucket) then addon._porcPendingPersonalLogByItem[itemID] = nil end
+        end
+      end
+    end
+    pending.items = {}
+  end
+
+  local hasPending = false
+  for itemID in pairs(missingItems) do
+    if type(itemID) == "number" and itemID > 0 then
+      pending.items[itemID] = true
+      addon._porcPendingPersonalLogByItem[itemID] = addon._porcPendingPersonalLogByItem[itemID] or {}
+      addon._porcPendingPersonalLogByItem[itemID][cacheKey] = true
+      if C_Item and C_Item.RequestLoadItemDataByID then
+        pcall(C_Item.RequestLoadItemDataByID, itemID)
+      end
+      hasPending = true
+    end
+  end
+  if not hasPending then
+    addon._porcPendingPersonalLogOrders[cacheKey] = nil
+  end
+  return hasPending
+end
+
+local function ensureItemDataListener()
+  if addon._porcPersonalItemDataFrame then return end
+  local frame = CreateFrame("Frame")
+  frame:RegisterEvent("ITEM_DATA_LOAD_RESULT")
+  frame:SetScript("OnEvent", function(_, event, itemID, success)
+    if event ~= "ITEM_DATA_LOAD_RESULT" then return end
+    if not success then return end
+    if type(itemID) ~= "number" then return end
+    local bucket = addon._porcPendingPersonalLogByItem[itemID]
+    if not bucket then return end
+    addon._porcPendingPersonalLogByItem[itemID] = nil
+    local keys = {}
+    for cacheKey in pairs(bucket) do
+      table.insert(keys, cacheKey)
+    end
+    for _, cacheKey in ipairs(keys) do
+      local pending = addon._porcPendingPersonalLogOrders[cacheKey]
+      if pending and pending.order then
+        addon.personal.MaybeLogPersonalOrder(pending.order)
+      end
+    end
+  end)
+  addon._porcPersonalItemDataFrame = frame
+end
 
 function addon.personal.GetOrderCustomerGUID(order)
   if not order then return nil end
@@ -228,10 +381,20 @@ end
 local function getQualityFromReagent(reagent)
   local quality = reagent.quality
                   or reagent.itemQuality
+                  or reagent.itemQualityID
+                  or reagent.itemQualityId
                   or reagent.rank
                   or reagent.tier
+                  or reagent.qualityID
+                  or reagent.qualityId
+                  or reagent.qualityTier
+                  or reagent.qualityLevel
+                  or reagent.craftingQuality
+                  or reagent.bonusItemQuality
                   or (reagent.item and (reagent.item.quality or reagent.item.itemQuality))
+                  or (reagent.item and (reagent.item.itemQualityID or reagent.item.itemQualityId))
                   or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality))
+                  or (reagent.reagent and (reagent.reagent.itemQualityID or reagent.reagent.itemQualityId))
   if type(quality) ~= "number" then quality = tonumber(quality) end
   if quality and quality <= 0 then quality = nil end
   return quality
@@ -302,7 +465,7 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
   }
 end
 
-local function buildReagentDisplayStrings(entries)
+local function buildReagentDisplayStrings(entries, missingNames)
   local aggregate, order = {}, {}
   if type(entries) ~= "table" then return order end
 
@@ -342,10 +505,18 @@ local function buildReagentDisplayStrings(entries)
     local data = aggregate[key]
     local displayName = data.name
     if (not displayName or displayName == "") and data.itemID then
-      displayName = addon.personal.GetItemNameSafe(data.itemID)
+      local fetchedName = addon.personal.GetItemNameSafe(data.itemID)
+      if fetchedName and fetchedName ~= "" then
+        displayName = fetchedName
+        data.name = fetchedName
+      end
     end
     if not displayName or displayName == "" then
       if data.itemID then
+        if missingNames then
+          local missingID = tonumber(data.itemID) or (type(data.itemID) == "string" and tonumber(string.match(data.itemID, "(%d+)")))
+          if missingID and missingID > 0 then missingNames[missingID] = true end
+        end
         displayName = string.format("item:%s", tostring(data.itemID))
       else
         displayName = tostring(key)
@@ -428,9 +599,22 @@ local function collectReagentEntries(order)
 end
 
 function addon.personal.RecordOrderMeta(order)
-  if not order or not order.orderID then return end
+  if not order then return end
   local required, optional = collectReagentEntries(order)
-  local previous = addon._porcOrderMetaByID[order.orderID]
+  local altKeys = buildOrderMetaAltKeys(order)
+  local previous
+  if order.orderID and addon._porcOrderMetaByID then
+    previous = addon._porcOrderMetaByID[order.orderID]
+  end
+  if (not previous) and addon._porcOrderMetaByAltKey then
+    for _, key in ipairs(altKeys) do
+      local candidate = addon._porcOrderMetaByAltKey[key]
+      if candidate then
+        previous = candidate
+        break
+      end
+    end
+  end
   local provided = addon.personal.CopyProvidedReagents(order.reagents)
   if (not provided or #provided == 0) and previous and type(previous.provided) == "table" then
     provided = addon.personal.CopyProvidedReagents(previous.provided)
@@ -443,7 +627,7 @@ function addon.personal.RecordOrderMeta(order)
   if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
     storedOptional = copyReagentEntryList(previous.logOptional)
   end
-  addon._porcOrderMetaByID[order.orderID] = {
+  local meta = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
     faction     = addon.personal.GetFactionSmart(order),
     guid        = addon.personal.GetOrderCustomerGUID(order),
@@ -454,6 +638,14 @@ function addon.personal.RecordOrderMeta(order)
     logRequired = storedRequired,
     logOptional = storedOptional,
   }
+  if order.orderID then
+    addon._porcOrderMetaByID[order.orderID] = meta
+  end
+  if (#storedRequired > 0) or (#storedOptional > 0) then
+    for _, key in ipairs(altKeys) do
+      addon._porcOrderMetaByAltKey[key] = meta
+    end
+  end
 end
 
 local function getOrderItemName(order)
@@ -497,51 +689,73 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   table.insert(lines, string.format("%s: %s", itemName, senderName))
 
   local requiredEntries, optionalEntries = collectReagentEntries(order)
+  local altKeys = buildOrderMetaAltKeys(order)
+  local meta
   if order.orderID and addon._porcOrderMetaByID then
-    local meta = addon._porcOrderMetaByID[order.orderID]
-    if meta then
-      if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
-        requiredEntries = copyReagentEntryList(meta.logRequired)
-      end
-      if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
-        optionalEntries = copyReagentEntryList(meta.logOptional)
+    meta = addon._porcOrderMetaByID[order.orderID]
+  end
+  if (not meta) and addon._porcOrderMetaByAltKey then
+    for _, key in ipairs(altKeys) do
+      local candidate = addon._porcOrderMetaByAltKey[key]
+      if candidate then
+        meta = candidate
+        break
       end
     end
   end
+  if meta then
+    if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
+      requiredEntries = copyReagentEntryList(meta.logRequired)
+    end
+    if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
+      optionalEntries = copyReagentEntryList(meta.logOptional)
+    end
+  end
 
-  local providedStrings = buildReagentDisplayStrings(requiredEntries)
+  local missingItems = {}
+  local providedStrings = buildReagentDisplayStrings(requiredEntries, missingItems)
   if #providedStrings > 0 then
     table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
   else
     table.insert(lines, "Reagents: (none provided)")
   end
 
-  local optionalStrings = buildReagentDisplayStrings(optionalEntries)
+  local optionalStrings = buildReagentDisplayStrings(optionalEntries, missingItems)
   if #optionalStrings > 0 then
     table.insert(lines, "Optional Reagents: " .. table.concat(optionalStrings, ", "))
   end
 
-  return lines
+  if not next(missingItems) then missingItems = nil end
+
+  return lines, missingItems
 end
 
 function addon.personal.MaybeLogPersonalOrder(order)
   if not order then return end
 
-  local cacheKey = order.orderID or order.orderId or order.id
-  if not cacheKey then
-    local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
-    local spellKey = order.spellID or order.recipeID or order.skillLineAbilityID or order.outputItemID or order.itemID or 0
-    local timeKey = order.creationTime or order.expirationTime or order.expiration or order.timeRemaining or 0
-    cacheKey = string.format("anon:%s:%s:%s", tostring(senderName), tostring(spellKey), tostring(timeKey))
-  end
+  local cacheKey = computePersonalOrderCacheKey(order)
 
   if cacheKey and addon._porcLoggedPersonalOrders[cacheKey] then return end
 
   local frame = DEFAULT_CHAT_FRAME
   if not frame or type(frame.AddMessage) ~= "function" then return end
 
-  local lines = addon.personal.BuildPersonalOrderLogLines(order)
+  local lines, missingItems = addon.personal.BuildPersonalOrderLogLines(order)
   if not lines or #lines == 0 then return end
+
+  if missingItems and next(missingItems) then
+    if cacheKey then
+      local registered = registerPendingPersonalOrder(cacheKey, order, missingItems)
+      if registered then
+        ensureItemDataListener()
+        return
+      else
+        clearPendingPersonalOrder(cacheKey)
+      end
+    end
+  elseif cacheKey then
+    clearPendingPersonalOrder(cacheKey)
+  end
 
   if cacheKey then
     addon._porcLoggedPersonalOrders[cacheKey] = true
