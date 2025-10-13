@@ -3,10 +3,14 @@ Changes:
 * Personal order logs now separate required and optional reagents, display reagent quality, and fall back to cached data for recrafts.
 * Added caching of normalized reagent metadata for reuse when orders omit unchanged reagents.
 * Improved reagent name lookups by requesting missing item data to reduce raw itemID outputs.
+* Added retry logic to delay personal-order logging until missing item data finishes loading and merged fallback reagent metadata so unchanged optional reagents persist across recrafts.
+* Derived reagent quality from recipe schematics when the order payload omits it.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
 * Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
+* Manual: Trigger a personal order immediately after logging in (before item data loads) and confirm the log waits until item names resolve instead of printing raw item IDs.
+* Manual: Recraft an order that downgrades a reagent and confirm the quality indicator reflects the correct rank sourced from the recipe schematic.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -148,18 +152,56 @@ end
 
 function addon.personal.GetItemNameSafe(itemID)
   local name
+  local pending = false
   if C_Item and C_Item.GetItemNameByID then
     local ok, n = pcall(C_Item.GetItemNameByID, itemID)
     if ok then name = n end
   end
+  if (not name or name == "") and GetItemInfo then
+    local info = GetItemInfo(itemID)
+    if info and info ~= "" then name = info end
+  end
   if (not name or name == "") and itemID and C_Item and C_Item.RequestLoadItemDataByID then
-    pcall(C_Item.RequestLoadItemDataByID, itemID)
+    local ok = pcall(C_Item.RequestLoadItemDataByID, itemID)
+    if ok then pending = true end
   end
   if name and name ~= "" then return name end
-  return nil
+  return nil, pending
 end
 
 addon._porcLoggedPersonalOrders = addon._porcLoggedPersonalOrders or {}
+addon._porcPendingPersonalLogRetries = addon._porcPendingPersonalLogRetries or {}
+
+local MAX_PERSONAL_LOG_RETRIES = 5
+
+local function schedulePersonalLogRetry(cacheKey, order)
+  if not cacheKey then return false end
+  if not C_Timer or type(C_Timer.After) ~= "function" then return false end
+  local state = addon._porcPendingPersonalLogRetries[cacheKey]
+  if not state then
+    state = { attempts = 0 }
+    addon._porcPendingPersonalLogRetries[cacheKey] = state
+  end
+  if state.attempts >= MAX_PERSONAL_LOG_RETRIES then
+    return false
+  end
+  state.attempts = state.attempts + 1
+  state.order = order
+  if state.timerActive then
+    return true
+  end
+  state.timerActive = true
+  local delay = math.min(0.5 * state.attempts, 3)
+  C_Timer.After(delay, function()
+    local pending = addon._porcPendingPersonalLogRetries[cacheKey]
+    if pending then
+      pending.timerActive = nil
+      addon._porcLoggedPersonalOrders[cacheKey] = nil
+      addon.personal.MaybeLogPersonalOrder(pending.order)
+    end
+  end)
+  return true
+end
 
 local OPTIONAL_SLOT_TYPE_IDS = {}
 local OPTIONAL_SLOT_TYPE_NAMES = {}
@@ -201,11 +243,31 @@ local function buildRecipeSlotLookup(order)
                 or slot.slotID
                 or slot.slot
     if idx then
+      local reagentsList = slot.reagents
+                          or (slot.reagentSlot and slot.reagentSlot.reagents)
+                          or (slot.slotInfo and slot.slotInfo.reagents)
+                          or {}
+      local qualityByItemID
+      if type(reagentsList) == "table" then
+        for _, choice in ipairs(reagentsList) do
+          local cid = choice.itemID or (choice.item and choice.item.itemID)
+          if cid then
+            local cq = choice.quality or choice.itemQuality or (choice.item and choice.item.quality)
+            if type(cq) ~= "number" then cq = tonumber(cq) end
+            if cq and cq > 0 then
+              qualityByItemID = qualityByItemID or {}
+              qualityByItemID[cid] = cq
+            end
+          end
+        end
+      end
       lookup[idx] = {
-        required     = slot.required,
-        reagentType  = slot.reagentType,
-        slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
-        dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
+        required        = slot.required,
+        reagentType     = slot.reagentType,
+        slotType        = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
+        dataSlotType    = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
+        reagents        = reagentsList,
+        qualityByItemID = qualityByItemID,
       }
     end
   end
@@ -258,7 +320,7 @@ local function determineOptional(slotData, reagent, override)
   return false
 end
 
-local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
+local function extractReagentIdentity(reagent, slotLookup, optionalOverride, context)
   if type(reagent) ~= "table" then return nil end
 
   local itemID = reagent.itemID
@@ -280,13 +342,35 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
                or reagent.name
                or reagent.text
   if (not name or name == "") and itemID then
-    name = addon.personal.GetItemNameSafe(itemID)
+    local resolvedName, pendingName = addon.personal.GetItemNameSafe(itemID)
+    name = resolvedName
+    if pendingName and context then
+      context.pendingItemData = true
+    end
   end
 
   local slotIndex = getSlotIndexFromReagent(reagent)
   local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
   local quality = getQualityFromReagent(reagent)
   local isOptional = determineOptional(slotData, reagent, optionalOverride)
+
+  if (not quality or quality <= 0) and slotData then
+    if slotData.qualityByItemID and itemID and slotData.qualityByItemID[itemID] then
+      quality = slotData.qualityByItemID[itemID]
+    elseif type(slotData.reagents) == "table" and itemID then
+      for _, choice in ipairs(slotData.reagents) do
+        local cid = choice.itemID or (choice.item and choice.item.itemID)
+        if cid == itemID then
+          local cq = choice.quality or choice.itemQuality or (choice.item and choice.item.quality)
+          if type(cq) ~= "number" then cq = tonumber(cq) end
+          if cq and cq > 0 then
+            quality = cq
+            break
+          end
+        end
+      end
+    end
+  end
 
   if not itemID and (not name or name == "") then
     return nil
@@ -302,7 +386,7 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
   }
 end
 
-local function buildReagentDisplayStrings(entries)
+local function buildReagentDisplayStrings(entries, context)
   local aggregate, order = {}, {}
   if type(entries) ~= "table" then return order end
 
@@ -342,10 +426,15 @@ local function buildReagentDisplayStrings(entries)
     local data = aggregate[key]
     local displayName = data.name
     if (not displayName or displayName == "") and data.itemID then
-      displayName = addon.personal.GetItemNameSafe(data.itemID)
+      local resolvedName, pendingName = addon.personal.GetItemNameSafe(data.itemID)
+      displayName = resolvedName
+      if pendingName and context then
+        context.pendingItemData = true
+      end
     end
     if not displayName or displayName == "" then
       if data.itemID then
+        if context then context.pendingItemData = true end
         displayName = string.format("item:%s", tostring(data.itemID))
       else
         displayName = tostring(key)
@@ -378,7 +467,44 @@ local function copyReagentEntryList(list)
   return out
 end
 
-local function collectReagentEntries(order)
+local function makeReagentEntryKey(entry)
+  if type(entry) ~= "table" then return nil end
+  if entry.slotIndex then return string.format("slot:%s", tostring(entry.slotIndex)) end
+  if entry.itemID then
+    local q = entry.quality or "-"
+    return string.format("item:%s:%s", tostring(entry.itemID), tostring(q))
+  end
+  if entry.name and entry.name ~= "" then
+    local q = entry.quality or "-"
+    return string.format("name:%s:%s", tostring(entry.name), tostring(q))
+  end
+  return nil
+end
+
+local function mergeReagentEntryLists(primary, fallback)
+  if type(primary) ~= "table" then primary = {} end
+  local seen = {}
+  for _, entry in ipairs(primary) do
+    local key = makeReagentEntryKey(entry)
+    if key then seen[key] = true end
+  end
+  if type(fallback) == "table" then
+    for _, entry in ipairs(fallback) do
+      if type(entry) == "table" then
+        local key = makeReagentEntryKey(entry)
+        if key and not seen[key] then
+          local copy = {}
+          for k, v in pairs(entry) do copy[k] = v end
+          table.insert(primary, copy)
+          seen[key] = true
+        end
+      end
+    end
+  end
+  return primary
+end
+
+local function collectReagentEntries(order, context)
   local required, optional = {}, {}
   if not order then return required, optional end
 
@@ -405,7 +531,7 @@ local function collectReagentEntries(order)
   local function addList(list, optionalOverride)
     if type(list) ~= "table" then return end
     for _, reagent in ipairs(list) do
-      local entry = extractReagentIdentity(reagent, slotLookup, optionalOverride)
+      local entry = extractReagentIdentity(reagent, slotLookup, optionalOverride, context)
       if entry and not alreadySeen(entry.slotIndex, entry) then
         if entry.isOptional then
           table.insert(optional, entry)
@@ -436,10 +562,12 @@ function addon.personal.RecordOrderMeta(order)
     provided = addon.personal.CopyProvidedReagents(previous.provided)
   end
   local storedRequired = copyReagentEntryList(required)
+  storedRequired = mergeReagentEntryLists(storedRequired, previous and previous.logRequired)
   if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
     storedRequired = copyReagentEntryList(previous.logRequired)
   end
   local storedOptional = copyReagentEntryList(optional)
+  storedOptional = mergeReagentEntryLists(storedOptional, previous and previous.logOptional)
   if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
     storedOptional = copyReagentEntryList(previous.logOptional)
   end
@@ -456,7 +584,7 @@ function addon.personal.RecordOrderMeta(order)
   }
 end
 
-local function getOrderItemName(order)
+local function getOrderItemName(order, context)
   if not order then return nil end
   if order.spellID and C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo then
     local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, order.spellID)
@@ -471,7 +599,8 @@ local function getOrderItemName(order)
     order.professionItemID,
   }
   for _, cid in ipairs(candidateIDs) do
-    local name = addon.personal.GetItemNameSafe(cid)
+    local name, pending = addon.personal.GetItemNameSafe(cid)
+    if pending and context then context.pendingItemData = true end
     if name and name ~= "" then
       return name
     end
@@ -487,41 +616,51 @@ local function getOrderItemName(order)
   return nil
 end
 
-function addon.personal.BuildPersonalOrderLogLines(order)
+function addon.personal.BuildPersonalOrderLogLines(order, context)
   if not order then return nil end
 
-  local itemName = getOrderItemName(order) or "Unknown Item"
+  context = context or {}
+
+  local itemName = getOrderItemName(order, context) or "Unknown Item"
   local senderName = addon.personal.GetSenderNameFromOrder(order) or "Unknown"
 
   local lines = {}
   table.insert(lines, string.format("%s: %s", itemName, senderName))
 
-  local requiredEntries, optionalEntries = collectReagentEntries(order)
+  local requiredEntries, optionalEntries = collectReagentEntries(order, context)
   if order.orderID and addon._porcOrderMetaByID then
     local meta = addon._porcOrderMetaByID[order.orderID]
     if meta then
-      if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
-        requiredEntries = copyReagentEntryList(meta.logRequired)
+      if type(meta.logRequired) == "table" then
+        if (#requiredEntries == 0) then
+          requiredEntries = copyReagentEntryList(meta.logRequired)
+        else
+          requiredEntries = mergeReagentEntryLists(requiredEntries, meta.logRequired)
+        end
       end
-      if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
-        optionalEntries = copyReagentEntryList(meta.logOptional)
+      if type(meta.logOptional) == "table" then
+        if (#optionalEntries == 0) then
+          optionalEntries = copyReagentEntryList(meta.logOptional)
+        else
+          optionalEntries = mergeReagentEntryLists(optionalEntries, meta.logOptional)
+        end
       end
     end
   end
 
-  local providedStrings = buildReagentDisplayStrings(requiredEntries)
+  local providedStrings = buildReagentDisplayStrings(requiredEntries, context)
   if #providedStrings > 0 then
     table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
   else
     table.insert(lines, "Reagents: (none provided)")
   end
 
-  local optionalStrings = buildReagentDisplayStrings(optionalEntries)
+  local optionalStrings = buildReagentDisplayStrings(optionalEntries, context)
   if #optionalStrings > 0 then
     table.insert(lines, "Optional Reagents: " .. table.concat(optionalStrings, ", "))
   end
 
-  return lines
+  return lines, context
 end
 
 function addon.personal.MaybeLogPersonalOrder(order)
@@ -540,10 +679,21 @@ function addon.personal.MaybeLogPersonalOrder(order)
   local frame = DEFAULT_CHAT_FRAME
   if not frame or type(frame.AddMessage) ~= "function" then return end
 
-  local lines = addon.personal.BuildPersonalOrderLogLines(order)
-  if not lines or #lines == 0 then return end
+  local context = {}
+  local lines = addon.personal.BuildPersonalOrderLogLines(order, context)
+  local pendingItemData = context and context.pendingItemData
+
+  if (not lines or #lines == 0) then
+    if pendingItemData and schedulePersonalLogRetry(cacheKey, order) then return end
+    return
+  end
+
+  if pendingItemData and schedulePersonalLogRetry(cacheKey, order) then
+    return
+  end
 
   if cacheKey then
+    addon._porcPendingPersonalLogRetries[cacheKey] = nil
     addon._porcLoggedPersonalOrders[cacheKey] = true
   end
 
