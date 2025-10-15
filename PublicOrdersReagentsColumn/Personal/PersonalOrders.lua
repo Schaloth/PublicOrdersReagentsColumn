@@ -3,11 +3,14 @@ Changes:
 * Added alternate metadata caching so recraft orders reuse reagent details even when Blizzard omits unchanged optional reagents.
 * Tracked pending reagent item data to re-log personal orders once item names load, preventing raw itemID output.
 * Extended reagent quality detection to handle additional item fields so quality ranks appear in logs.
+* Added verbose debug logging helpers to inspect reagent slot data, raw API payloads, and cached metadata reuse for personal orders.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
 * Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
 * Manual: Trigger a personal order while item data is still loading (e.g., relog then open orders) and verify the log eventually shows item names instead of itemIDs.
+* Manual: Enable the new debug logging (on by default) and capture first-craft vs. recraft personal orders to compare raw reagent lists, slot metadata, and cached fallback usage.
+* Manual: For an order that should surface reagent quality, confirm the debug output reports the quality detected (or missing) for each slot.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -16,6 +19,61 @@ Tests:
 
 local addonName, addon = ...
 addon.personal = addon.personal or {}
+
+addon.personal.DEBUG_REAGENT_LOGS = addon.personal.DEBUG_REAGENT_LOGS ~= false
+
+local DEBUG_PREFIX = "[PORC Personal Debug]"
+
+local function debugFormatValue(value, depth, visited)
+  depth = depth or 0
+  if depth > 2 then
+    if type(value) == "table" then return "{…}" end
+    return tostring(value)
+  end
+  local vType = type(value)
+  if vType == "table" then
+    visited = visited or {}
+    if visited[value] then return "<cycle>" end
+    visited[value] = true
+    local parts, count = {}, 0
+    for k, v in pairs(value) do
+      count = count + 1
+      if count > 8 then
+        table.insert(parts, "…")
+        break
+      end
+      table.insert(parts, string.format("%s=%s", tostring(k), debugFormatValue(v, depth + 1, visited)))
+    end
+    visited[value] = nil
+    return "{" .. table.concat(parts, ", ") .. "}"
+  elseif vType == "string" then
+    local trimmed = value
+    if #trimmed > 120 then
+      trimmed = string.sub(trimmed, 1, 120) .. "…"
+    end
+    return string.format("%q", trimmed)
+  else
+    return tostring(value)
+  end
+end
+
+local function debugPrint(context, fmt, ...)
+  if addon.personal.DEBUG_REAGENT_LOGS == false then return end
+  local message = ""
+  if fmt and fmt ~= "" then
+    local ok, formatted = pcall(string.format, fmt, ...)
+    message = ok and formatted or tostring(fmt)
+  end
+  if context and context ~= "" then
+    message = string.format("[%s] %s", context, message)
+  end
+  print(DEBUG_PREFIX .. " " .. message)
+end
+
+local function debugDump(context, label, value)
+  if addon.personal.DEBUG_REAGENT_LOGS == false then return end
+  debugPrint(context, "%s=%s", tostring(label), debugFormatValue(value, 0, {}))
+end
 
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
@@ -341,11 +399,30 @@ end
 
 local function buildRecipeSlotLookup(order)
   local lookup = {}
-  if not order or not order.spellID then return lookup end
-  if not C_TradeSkillUI or not C_TradeSkillUI.GetRecipeSchematic then return lookup end
+  if not order or not order.spellID then
+    debugPrint("slots", "Skipping slot lookup: missing order or spellID (orderID=%s)", tostring(order and (order.orderID or order.orderId or order.id)))
+    return lookup
+  end
+  debugPrint("slots", "Building slot lookup for orderID=%s spellID=%s isRecraft=%s", tostring(order.orderID or order.orderId or order.id), tostring(order.spellID), tostring(order.isRecraft))
+  if not C_TradeSkillUI or not C_TradeSkillUI.GetRecipeSchematic then
+    debugPrint("slots", "C_TradeSkillUI.GetRecipeSchematic unavailable; cannot inspect slots")
+    return lookup
+  end
   local ok, schematic = pcall(C_TradeSkillUI.GetRecipeSchematic, order.spellID, order.isRecraft)
-  if not ok then return lookup end
+  if not ok then
+    debugPrint("slots", "GetRecipeSchematic failed: %s", tostring(schematic))
+    return lookup
+  end
+  if not schematic then
+    debugPrint("slots", "GetRecipeSchematic returned nil for spellID=%s", tostring(order.spellID))
+    return lookup
+  end
   local slots = (schematic and schematic.reagentSlotSchematics) or {}
+  if type(slots) ~= "table" then
+    debugDump("slots", "unexpectedSlots", slots)
+    slots = {}
+  end
+  local captured = 0
   for _, slot in ipairs(slots) do
     local idx = slot.slotIndex
                 or slot.dataSlotIndex
@@ -360,8 +437,13 @@ local function buildRecipeSlotLookup(order)
         slotType     = slot.slotType or (slot.slotInfo and slot.slotInfo.slotType),
         dataSlotType = slot.dataSlotType or (slot.slotInfo and slot.slotInfo.slotType),
       }
+      captured = captured + 1
+      debugPrint("slots", "slotIndex=%s required=%s reagentType=%s slotType=%s dataSlotType=%s", tostring(idx), tostring(lookup[idx].required), tostring(lookup[idx].reagentType), tostring(lookup[idx].slotType), tostring(lookup[idx].dataSlotType))
+    else
+      debugDump("slots", "slotWithoutIndex", slot)
     end
   end
+  debugPrint("slots", "Captured %d slot records", captured)
   return lookup
 end
 
@@ -379,25 +461,43 @@ local function getSlotIndexFromReagent(reagent)
 end
 
 local function getQualityFromReagent(reagent)
-  local quality = reagent.quality
-                  or reagent.itemQuality
-                  or reagent.itemQualityID
-                  or reagent.itemQualityId
-                  or reagent.rank
-                  or reagent.tier
-                  or reagent.qualityID
-                  or reagent.qualityId
-                  or reagent.qualityTier
-                  or reagent.qualityLevel
-                  or reagent.craftingQuality
-                  or reagent.bonusItemQuality
-                  or (reagent.item and (reagent.item.quality or reagent.item.itemQuality))
-                  or (reagent.item and (reagent.item.itemQualityID or reagent.item.itemQualityId))
-                  or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality))
-                  or (reagent.reagent and (reagent.reagent.itemQualityID or reagent.reagent.itemQualityId))
-  if type(quality) ~= "number" then quality = tonumber(quality) end
-  if quality and quality <= 0 then quality = nil end
-  return quality
+  local candidates = {
+    reagent and reagent.quality,
+    reagent and reagent.itemQuality,
+    reagent and reagent.itemQualityID,
+    reagent and reagent.itemQualityId,
+    reagent and reagent.rank,
+    reagent and reagent.tier,
+    reagent and reagent.qualityID,
+    reagent and reagent.qualityId,
+    reagent and reagent.qualityTier,
+    reagent and reagent.qualityLevel,
+    reagent and reagent.craftingQuality,
+    reagent and reagent.bonusItemQuality,
+    reagent and reagent.reagentQuality,
+    reagent and reagent.selectedQuality,
+    reagent and reagent.reagentQualityTier,
+    reagent and reagent.reagentQualityID,
+    reagent and reagent.reagentQualityId,
+    reagent and reagent.selectedQualityID,
+    reagent and reagent.selectedQualityId,
+    reagent and reagent.item and (reagent.item.quality or reagent.item.itemQuality),
+    reagent and reagent.item and (reagent.item.itemQualityID or reagent.item.itemQualityId),
+    reagent and reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality),
+    reagent and reagent.reagent and (reagent.reagent.itemQualityID or reagent.reagent.itemQualityId),
+  }
+  local foundRaw = false
+  for _, candidate in ipairs(candidates) do
+    if candidate ~= nil then
+      foundRaw = true
+      local q = candidate
+      if type(q) ~= "number" then q = tonumber(q) end
+      if q and q > 0 then
+        return q, true
+      end
+    end
+  end
+  return nil, foundRaw
 end
 
 local function determineOptional(slotData, reagent, override)
@@ -422,7 +522,12 @@ local function determineOptional(slotData, reagent, override)
 end
 
 local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
-  if type(reagent) ~= "table" then return nil end
+  if type(reagent) ~= "table" then
+    if reagent ~= nil then
+      debugPrint("collect", "Ignoring non-table reagent payload: %s", tostring(reagent))
+    end
+    return nil
+  end
 
   local itemID = reagent.itemID
                   or (reagent.item and reagent.item.itemID)
@@ -448,14 +553,16 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
 
   local slotIndex = getSlotIndexFromReagent(reagent)
   local slotData = slotIndex and slotLookup and slotLookup[slotIndex] or nil
-  local quality = getQualityFromReagent(reagent)
+  local quality, sawQualityField = getQualityFromReagent(reagent)
   local isOptional = determineOptional(slotData, reagent, optionalOverride)
 
   if not itemID and (not name or name == "") then
+    debugPrint("collect", "Discarding reagent missing identifiers (slotIndex=%s optionalOverride=%s)", tostring(slotIndex), tostring(optionalOverride))
+    debugDump("collect", "reagentMissingIdentity", reagent)
     return nil
   end
 
-  return {
+  local entry = {
     itemID     = itemID,
     name       = name,
     quantity   = quantity,
@@ -463,6 +570,11 @@ local function extractReagentIdentity(reagent, slotLookup, optionalOverride)
     slotIndex  = slotIndex,
     isOptional = isOptional,
   }
+  debugPrint("collect", "Entry built itemID=%s name=%s qty=%s quality=%s hadQualityField=%s slotIndex=%s isOptional=%s override=%s slotRequired=%s slotType=%s dataSlotType=%s", tostring(entry.itemID), tostring(entry.name), tostring(entry.quantity), tostring(entry.quality), tostring(sawQualityField), tostring(entry.slotIndex), tostring(entry.isOptional), tostring(optionalOverride), tostring(slotData and slotData.required), tostring(slotData and slotData.slotType), tostring(slotData and slotData.dataSlotType))
+  if (not entry.quality) and sawQualityField then
+    debugDump("collect", "qualitySourceData", reagent)
+  end
+  return entry
 end
 
 local function buildReagentDisplayStrings(entries, missingNames)
@@ -522,6 +634,16 @@ local function buildReagentDisplayStrings(entries, missingNames)
         displayName = tostring(key)
       end
     end
+    debugPrint(
+      "display",
+      "Aggregate key=%s qty=%s hasQuantity=%s quality=%s itemID=%s displayName=%s",
+      tostring(key),
+      tostring(data.qty),
+      tostring(data.hasQuantity),
+      tostring(data.quality),
+      tostring(data.itemID),
+      tostring(displayName)
+    )
     local qualitySuffix = ""
     if data.quality and data.quality > 0 then
       qualitySuffix = string.format(" (Q%d)", data.quality)
@@ -532,6 +654,8 @@ local function buildReagentDisplayStrings(entries, missingNames)
       table.insert(strings, string.format("%s%s", displayName, qualitySuffix))
     end
   end
+
+  debugDump("display", "strings", strings)
 
   return strings
 end
@@ -556,6 +680,20 @@ local function collectReagentEntries(order)
   local slotLookup = buildRecipeSlotLookup(order)
   local seenBySlot = {}
 
+  debugPrint(
+    "collect",
+    "Collecting reagents for orderID=%s isRecraft=%s spellID=%s listCounts(reagents=%s required=%s optional=%s finishing=%s modifiers=%s salvaged=%s)",
+    tostring(order.orderID or order.orderId or order.id),
+    tostring(order.isRecraft),
+    tostring(order.spellID),
+    tostring(type(order.reagents) == "table" and #order.reagents or (order.reagents and "?" or 0)),
+    tostring(type(order.requiredReagents) == "table" and #order.requiredReagents or (order.requiredReagents and "?" or 0)),
+    tostring(type(order.optionalReagents) == "table" and #order.optionalReagents or (order.optionalReagents and "?" or 0)),
+    tostring(type(order.finishingReagents) == "table" and #order.finishingReagents or (order.finishingReagents and "?" or 0)),
+    tostring(type(order.modifiers) == "table" and #order.modifiers or (order.modifiers and "?" or 0)),
+    tostring(type(order.salvagedReagents) == "table" and #order.salvagedReagents or (order.salvagedReagents and "?" or 0))
+  )
+
   local function markSeen(slotIndex, entry)
     if not slotIndex then return end
     local key = tostring(slotIndex)
@@ -573,9 +711,16 @@ local function collectReagentEntries(order)
     return bucket[dedupe] == true
   end
 
-  local function addList(list, optionalOverride)
-    if type(list) ~= "table" then return end
-    for _, reagent in ipairs(list) do
+  local function addList(list, optionalOverride, sourceLabel)
+    local label = sourceLabel or "unknownList"
+    if type(list) ~= "table" then
+      if list ~= nil then
+        debugDump("collect", label .. "_nonTable", list)
+      end
+      return
+    end
+    for index, reagent in ipairs(list) do
+      debugDump("collect", string.format("%s[%d]_raw", label, index), reagent)
       local entry = extractReagentIdentity(reagent, slotLookup, optionalOverride)
       if entry and not alreadySeen(entry.slotIndex, entry) then
         if entry.isOptional then
@@ -584,16 +729,29 @@ local function collectReagentEntries(order)
           table.insert(required, entry)
         end
         markSeen(entry.slotIndex, entry)
+      elseif entry then
+        debugPrint(
+          "collect",
+          "Skipping duplicate entry from %s[%d] slot=%s itemID=%s name=%s",
+          label,
+          index,
+          tostring(entry.slotIndex),
+          tostring(entry.itemID),
+          tostring(entry.name)
+        )
       end
     end
   end
 
-  addList(order.reagents, nil)
-  addList(order.requiredReagents, false)
-  addList(order.optionalReagents, true)
-  addList(order.finishingReagents, true)
-  addList(order.modifiers, true)
-  addList(order.salvagedReagents, true)
+  addList(order.reagents, nil, "order.reagents")
+  addList(order.requiredReagents, false, "order.requiredReagents")
+  addList(order.optionalReagents, true, "order.optionalReagents")
+  addList(order.finishingReagents, true, "order.finishingReagents")
+  addList(order.modifiers, true, "order.modifiers")
+  addList(order.salvagedReagents, true, "order.salvagedReagents")
+
+  debugDump("collect", "requiredEntries", required)
+  debugDump("collect", "optionalEntries", optional)
 
   return required, optional
 end
@@ -621,10 +779,12 @@ function addon.personal.RecordOrderMeta(order)
   end
   local storedRequired = copyReagentEntryList(required)
   if (#storedRequired == 0) and previous and type(previous.logRequired) == "table" then
+    debugPrint("meta", "Reusing %d required entries from previous meta", #previous.logRequired)
     storedRequired = copyReagentEntryList(previous.logRequired)
   end
   local storedOptional = copyReagentEntryList(optional)
   if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
+    debugPrint("meta", "Reusing %d optional entries from previous meta", #previous.logOptional)
     storedOptional = copyReagentEntryList(previous.logOptional)
   end
   local meta = {
@@ -638,6 +798,18 @@ function addon.personal.RecordOrderMeta(order)
     logRequired = storedRequired,
     logOptional = storedOptional,
   }
+  debugPrint(
+    "meta",
+    "Record meta orderID=%s isRecraft=%s required=%d optional=%d provided=%d previousMeta=%s",
+    tostring(order.orderID or order.orderId or order.id),
+    tostring(order.isRecraft),
+    #storedRequired,
+    #storedOptional,
+    provided and #provided or 0,
+    previous and "true" or "false"
+  )
+  debugDump("meta", "storedRequired", storedRequired)
+  debugDump("meta", "storedOptional", storedOptional)
   if order.orderID then
     addon._porcOrderMetaByID[order.orderID] = meta
   end
@@ -691,6 +863,14 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   local requiredEntries, optionalEntries = collectReagentEntries(order)
   local altKeys = buildOrderMetaAltKeys(order)
   local meta
+  debugPrint(
+    "log",
+    "Building log lines for orderID=%s isRecraft=%s required=%d optional=%d",
+    tostring(order.orderID or order.orderId or order.id),
+    tostring(order.isRecraft),
+    #requiredEntries,
+    #optionalEntries
+  )
   if order.orderID and addon._porcOrderMetaByID then
     meta = addon._porcOrderMetaByID[order.orderID]
   end
@@ -705,15 +885,18 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   end
   if meta then
     if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
+      debugPrint("log", "Falling back to meta required entries (%d)", #meta.logRequired)
       requiredEntries = copyReagentEntryList(meta.logRequired)
     end
     if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
+      debugPrint("log", "Falling back to meta optional entries (%d)", #meta.logOptional)
       optionalEntries = copyReagentEntryList(meta.logOptional)
     end
   end
 
   local missingItems = {}
   local providedStrings = buildReagentDisplayStrings(requiredEntries, missingItems)
+  debugDump("log", "requiredDisplay", providedStrings)
   if #providedStrings > 0 then
     table.insert(lines, "Reagents: " .. table.concat(providedStrings, ", "))
   else
@@ -721,11 +904,19 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   end
 
   local optionalStrings = buildReagentDisplayStrings(optionalEntries, missingItems)
+  debugDump("log", "optionalDisplay", optionalStrings)
   if #optionalStrings > 0 then
     table.insert(lines, "Optional Reagents: " .. table.concat(optionalStrings, ", "))
   end
 
   if not next(missingItems) then missingItems = nil end
+  if missingItems then
+    debugDump("log", "missingItems", missingItems)
+  else
+    debugPrint("log", "No missing itemIDs detected for this order")
+  end
+
+  debugDump("log", "finalLines", lines)
 
   return lines, missingItems
 end
@@ -735,6 +926,14 @@ function addon.personal.MaybeLogPersonalOrder(order)
 
   local cacheKey = computePersonalOrderCacheKey(order)
 
+  debugPrint(
+    "maybe",
+    "MaybeLogPersonalOrder orderID=%s cacheKey=%s isRecraft=%s",
+    tostring(order.orderID or order.orderId or order.id),
+    tostring(cacheKey),
+    tostring(order.isRecraft)
+  )
+
   if cacheKey and addon._porcLoggedPersonalOrders[cacheKey] then return end
 
   local frame = DEFAULT_CHAT_FRAME
@@ -743,9 +942,13 @@ function addon.personal.MaybeLogPersonalOrder(order)
   local lines, missingItems = addon.personal.BuildPersonalOrderLogLines(order)
   if not lines or #lines == 0 then return end
 
+  debugDump("maybe", "builtLines", lines)
+
   if missingItems and next(missingItems) then
+    debugDump("maybe", "missingItems", missingItems)
     if cacheKey then
       local registered = registerPendingPersonalOrder(cacheKey, order, missingItems)
+      debugPrint("maybe", "Pending registration result=%s", tostring(registered))
       if registered then
         ensureItemDataListener()
         return
@@ -761,6 +964,7 @@ function addon.personal.MaybeLogPersonalOrder(order)
     addon._porcLoggedPersonalOrders[cacheKey] = true
   end
 
+  debugPrint("maybe", "Emitting %d log lines to chat", #lines)
   for _, line in ipairs(lines) do
     if line and line ~= "" then
       frame:AddMessage(line)
