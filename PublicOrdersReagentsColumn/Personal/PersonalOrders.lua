@@ -3,11 +3,13 @@ Changes:
 * Added alternate metadata caching so recraft orders reuse reagent details even when Blizzard omits unchanged optional reagents.
 * Tracked pending reagent item data to re-log personal orders once item names load, preventing raw itemID output.
 * Extended reagent quality detection to handle additional item fields so quality ranks appear in logs.
+* Instrumented personal-order reagent parsing with debug logging to trace recraft fallback paths and quality detection.
 
 Tests:
 * Manual: Submit a first-craft personal order with optional reagents and verify chat log lines split required/optional entries with quality.
 * Manual: Submit a recraft personal order reusing optional reagents and verify unchanged optional reagents still appear in the log.
 * Manual: Trigger a personal order while item data is still loading (e.g., relog then open orders) and verify the log eventually shows item names instead of itemIDs.
+* Manual: Enable debug logging, submit first-craft and recraft personal orders, and inspect chat output for detailed reagent/quality traces.
 ]]
 -- PersonalOrders.lua
 -- Extracted personal-order helpers split from PublicOrdersReagentsColumn.lua
@@ -16,6 +18,65 @@ Tests:
 
 local addonName, addon = ...
 addon.personal = addon.personal or {}
+
+addon._porcDebugPersonalLogs = addon._porcDebugPersonalLogs ~= false
+
+local DEBUG_PREFIX = "[PORC Personal Debug]"
+
+local function debugSerialize(value, depth, visited)
+  depth = depth or 0
+  if type(value) ~= "table" then
+    if type(value) == "string" then return value end
+    if value == nil then return "nil" end
+    return tostring(value)
+  end
+
+  visited = visited or {}
+  if visited[value] then return "<cycle>" end
+  visited[value] = true
+
+  if depth >= 1 then
+    visited[value] = nil
+    return string.format("<table:%d>", #value)
+  end
+
+  local parts, count = {}, 0
+  for k, v in pairs(value) do
+    count = count + 1
+    if count > 5 then
+      table.insert(parts, "...")
+      break
+    end
+    table.insert(parts, string.format("%s=%s", tostring(k), debugSerialize(v, depth + 1, visited)))
+  end
+
+  visited[value] = nil
+  return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+local function debugLog(tag, ...)
+  if not addon._porcDebugPersonalLogs then return end
+  local pieces = { DEBUG_PREFIX }
+  if tag and tag ~= "" then table.insert(pieces, string.format("[%s]", tostring(tag))) end
+  local argCount = select("#", ...)
+  for i = 1, argCount do
+    local value = select(i, ...)
+    table.insert(pieces, debugSerialize(value))
+  end
+  local message = table.concat(pieces, " ")
+  if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+    DEFAULT_CHAT_FRAME:AddMessage(message)
+  else
+    print(message)
+  end
+end
+
+local function countTableEntries(tbl)
+  if type(tbl) ~= "table" then return 0 end
+  local count = 0
+  for _ in pairs(tbl) do count = count + 1 end
+  return count
+end
 
 -- ==== Sender/Faction constants ====
 local RACE_TO_FACTION = {
@@ -378,25 +439,74 @@ local function getSlotIndexFromReagent(reagent)
       or reagent.index
 end
 
+local QUALITY_CANDIDATE_PATHS = {
+  { "quality" },
+  { "itemQuality" },
+  { "itemQualityID" },
+  { "itemQualityId" },
+  { "rank" },
+  { "tier" },
+  { "qualityID" },
+  { "qualityId" },
+  { "qualityTier" },
+  { "qualityLevel" },
+  { "craftingQuality" },
+  { "bonusItemQuality" },
+  { "item", "quality" },
+  { "item", "itemQuality" },
+  { "item", "itemQualityID" },
+  { "item", "itemQualityId" },
+  { "reagent", "quality" },
+  { "reagent", "itemQuality" },
+  { "reagent", "itemQualityID" },
+  { "reagent", "itemQualityId" },
+}
+
+local function getPathValue(source, path)
+  local value = source
+  for _, key in ipairs(path) do
+    if type(value) ~= "table" then return nil end
+    value = value[key]
+  end
+  return value
+end
+
 local function getQualityFromReagent(reagent)
-  local quality = reagent.quality
-                  or reagent.itemQuality
-                  or reagent.itemQualityID
-                  or reagent.itemQualityId
-                  or reagent.rank
-                  or reagent.tier
-                  or reagent.qualityID
-                  or reagent.qualityId
-                  or reagent.qualityTier
-                  or reagent.qualityLevel
-                  or reagent.craftingQuality
-                  or reagent.bonusItemQuality
-                  or (reagent.item and (reagent.item.quality or reagent.item.itemQuality))
-                  or (reagent.item and (reagent.item.itemQualityID or reagent.item.itemQualityId))
-                  or (reagent.reagent and (reagent.reagent.quality or reagent.reagent.itemQuality))
-                  or (reagent.reagent and (reagent.reagent.itemQualityID or reagent.reagent.itemQualityId))
-  if type(quality) ~= "number" then quality = tonumber(quality) end
-  if quality and quality <= 0 then quality = nil end
+  if type(reagent) ~= "table" then return nil end
+
+  local chosenPath, quality
+  for _, path in ipairs(QUALITY_CANDIDATE_PATHS) do
+    local rawValue = getPathValue(reagent, path)
+    if rawValue ~= nil then
+      local numeric = rawValue
+      if type(numeric) ~= "number" then numeric = tonumber(numeric) end
+      if numeric and numeric > 0 then
+        chosenPath, quality = path, numeric
+        break
+      else
+        debugLog(
+          "quality-nonpositive",
+          string.format("path=%s value=%s", table.concat(path, "."), tostring(rawValue)),
+          { itemID = reagent.itemID or reagent.reagentID, slotIndex = getSlotIndexFromReagent(reagent) }
+        )
+      end
+    end
+  end
+
+  if quality then
+    debugLog(
+      "quality-detected",
+      string.format("path=%s quality=%s", table.concat(chosenPath, "."), tostring(quality)),
+      { itemID = reagent.itemID or reagent.reagentID, slotIndex = getSlotIndexFromReagent(reagent) }
+    )
+  else
+    debugLog(
+      "quality-missing",
+      { itemID = reagent.itemID or reagent.reagentID, slotIndex = getSlotIndexFromReagent(reagent) },
+      reagent
+    )
+  end
+
   return quality
 end
 
@@ -556,6 +666,17 @@ local function collectReagentEntries(order)
   local slotLookup = buildRecipeSlotLookup(order)
   local seenBySlot = {}
 
+  debugLog(
+    "collect-start",
+    {
+      orderID = order.orderID or order.orderId or order.id,
+      isRecraft = order.isRecraft,
+      spellID = order.spellID,
+      hasReagents = type(order.reagents) == "table",
+      hasOptional = type(order.optionalReagents) == "table",
+    }
+  )
+
   local function markSeen(slotIndex, entry)
     if not slotIndex then return end
     local key = tostring(slotIndex)
@@ -573,27 +694,64 @@ local function collectReagentEntries(order)
     return bucket[dedupe] == true
   end
 
-  local function addList(list, optionalOverride)
-    if type(list) ~= "table" then return end
-    for _, reagent in ipairs(list) do
+  local function addList(list, optionalOverride, sourceLabel)
+    if type(list) ~= "table" then
+      debugLog("collect-source-empty", sourceLabel, { optionalOverride = optionalOverride, reason = "not-table" })
+      return
+    end
+    if #list == 0 then
+      debugLog("collect-source-empty", sourceLabel, { optionalOverride = optionalOverride, reason = "empty" })
+      return
+    end
+    for index, reagent in ipairs(list) do
       local entry = extractReagentIdentity(reagent, slotLookup, optionalOverride)
-      if entry and not alreadySeen(entry.slotIndex, entry) then
+      if not entry then
+        debugLog("collect-skip", sourceLabel, { index = index, reason = "no-entry" }, reagent)
+      elseif alreadySeen(entry.slotIndex, entry) then
+        debugLog(
+          "collect-duplicate",
+          sourceLabel,
+          { index = index, slotIndex = entry.slotIndex, itemID = entry.itemID, name = entry.name }
+        )
+      else
         if entry.isOptional then
           table.insert(optional, entry)
         else
           table.insert(required, entry)
         end
         markSeen(entry.slotIndex, entry)
+        debugLog(
+          "collect-add",
+          sourceLabel,
+          {
+            index = index,
+            slotIndex = entry.slotIndex,
+            itemID = entry.itemID,
+            name = entry.name,
+            quantity = entry.quantity,
+            quality = entry.quality,
+            isOptional = entry.isOptional,
+          }
+        )
       end
     end
   end
 
-  addList(order.reagents, nil)
-  addList(order.requiredReagents, false)
-  addList(order.optionalReagents, true)
-  addList(order.finishingReagents, true)
-  addList(order.modifiers, true)
-  addList(order.salvagedReagents, true)
+  addList(order.reagents, nil, "reagents")
+  addList(order.requiredReagents, false, "requiredReagents")
+  addList(order.optionalReagents, true, "optionalReagents")
+  addList(order.finishingReagents, true, "finishingReagents")
+  addList(order.modifiers, true, "modifiers")
+  addList(order.salvagedReagents, true, "salvagedReagents")
+
+  debugLog(
+    "collect-complete",
+    {
+      requiredCount = #required,
+      optionalCount = #optional,
+      slotLookupCount = countTableEntries(slotLookup),
+    }
+  )
 
   return required, optional
 end
@@ -627,6 +785,15 @@ function addon.personal.RecordOrderMeta(order)
   if (#storedOptional == 0) and previous and type(previous.logOptional) == "table" then
     storedOptional = copyReagentEntryList(previous.logOptional)
   end
+  debugLog(
+    "record-meta",
+    {
+      orderID = order.orderID,
+      requiredCaptured = #storedRequired,
+      optionalCaptured = #storedOptional,
+      hadPrevious = previous ~= nil,
+    }
+  )
   local meta = {
     sender      = addon.personal.GetSenderNameFromOrder(order),
     faction     = addon.personal.GetFactionSmart(order),
@@ -706,9 +873,11 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   if meta then
     if (#requiredEntries == 0) and type(meta.logRequired) == "table" then
       requiredEntries = copyReagentEntryList(meta.logRequired)
+      debugLog("loglines-fallback-required", { orderID = order.orderID, count = #requiredEntries })
     end
     if (#optionalEntries == 0) and type(meta.logOptional) == "table" then
       optionalEntries = copyReagentEntryList(meta.logOptional)
+      debugLog("loglines-fallback-optional", { orderID = order.orderID, count = #optionalEntries })
     end
   end
 
@@ -726,6 +895,16 @@ function addon.personal.BuildPersonalOrderLogLines(order)
   end
 
   if not next(missingItems) then missingItems = nil end
+
+  debugLog(
+    "loglines-built",
+    {
+      orderID = order.orderID,
+      requiredStrings = #providedStrings,
+      optionalStrings = #optionalStrings,
+      missingCount = countTableEntries(missingItems),
+    }
+  )
 
   return lines, missingItems
 end
