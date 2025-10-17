@@ -7,7 +7,7 @@
 ## IconTexture: Interface\Icons\INV_Alchemy_90_Reagent_Blue
 ## LoadOnDemand: 1
 ## LoadWith: Blizzard_Professions
-## OptionalDeps: Auctionator
+## OptionalDeps: Auctionator, Blizzard_Professions, Blizzard_ProfessionsCustomerOrders
 ## SavedVariablesPerCharacter: PublicOrdersReagentsColumnToolSelectionDB
 ## SavedVariables: PublicOrdersReagentsColumnADB
 
@@ -45,6 +45,7 @@ Personal\PersonalOrders.lua
 
 ## Icons on crafting orders module
 PublicOrdersReagentsColumn.lua
+##Modules\PersonalOrderLogger.lua
 
 ## 'Offline' crafting orders module
 TabHandler.lua
@@ -67,3 +68,5 @@ FirstCraftIcon.lua
 MissingMatCost.lua
 options.lua
 init.lua
+
+Modules\PersonalOrderLogger_Allocations.lua
